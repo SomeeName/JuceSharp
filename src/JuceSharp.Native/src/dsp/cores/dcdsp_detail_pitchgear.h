@@ -352,8 +352,16 @@ public:
     /// the lowest note, which is the floor a correlation needs).
     static constexpr int kWindow = 512;
 
-    void prepare(double sampleRate) {
+    void prepare(double sampleRate) { prepare(sampleRate, kMinHz); }
+
+    /// Same, for a caller that never needs to hear below `minHz`. The lag
+    /// search stops at that note's period and the analysis window shrinks to
+    /// two periods of it plus a little, so a new note is heard sooner; the
+    /// octave guard also checks more submultiples (see analyse()). At kMinHz
+    /// (or below) it is exactly the default geometry.
+    void prepare(double sampleRate, double minHz) {
         sr_ = (sampleRate > 0.0) ? sampleRate : 48000.0;
+        minHz_ = (minHz > kMinHz && minHz < kMaxHz * 0.5) ? minHz : kMinHz;
 
         // Everything below is RATE-owned. 4 at 48 kHz, 16 at 192 kHz.
         decim_ = (int) std::lround(sr_ / kTargetDecimatedHz);
@@ -366,10 +374,15 @@ public:
         aa2_.setLowpass(sr_, 0.40 * decSr_ * 0.5, 1.31);
 
         minLag_ = (int) std::floor(decSr_ / kMaxHz);
-        maxLag_ = (int) std::ceil(decSr_ / kMinHz);
+        maxLag_ = (int) std::ceil(decSr_ / minHz_);
         if (minLag_ < 2) minLag_ = 2;
         if (maxLag_ > kWindow - 2) maxLag_ = kWindow - 2;
         if (maxLag_ <= minLag_ + 4) maxLag_ = minLag_ + 4;
+        // The ring stays kWindow long (it is masked with kWindow - 1); only the
+        // stretch an analysis looks at gets shorter.
+        window_ = kWindow;
+        if (minHz_ > kMinHz) window_ = std::min(kWindow, 2 * maxLag_ + kWindowSlack);
+        maxSubmultiple_ = (minHz_ > kMinHz) ? kWideSubmultiple : kDefaultSubmultiple;
 
         // One analysis every ~5 ms of REAL time, whatever the rate.
         hop_ = (int) std::lround(sr_ * 0.005);
@@ -408,14 +421,21 @@ public:
         clarity_ = 0.0f;
         amp_ = 0.0f;
         confident_ = false;
+        analyses_ = 0;
     }
 
     int decimation() const { return decim_; }
+    /// Decimated samples one analysis looks at (kWindow unless a minHz above
+    /// kMinHz was given to prepare()).
+    int windowSamples() const { return window_; }
+    /// How many analyses have run since reset(). A caller that needs to act
+    /// once per answer (rather than once per changed frequency) watches this.
+    long long analysisCount() const { return analyses_; }
     int hopSamples() const { return hop_; }
     /// Tracking latency in FULL-RATE samples: the window this answer describes
     /// is centred half a window back. Reported honestly rather than folded into
     /// a module's latencySamples() — the tracker delays no audio.
-    int analysisLagSamples() const { return (kWindow / 2) * decim_; }
+    int analysisLagSamples() const { return (window_ / 2) * decim_; }
 
     float frequencyHz() const { return freq_; }
     float clarity() const { return clarity_; }
@@ -455,7 +475,7 @@ private:
     };
 
     float at(int offsetFromOldest) const {
-        const long long a = write_ - (long long) kWindow + (long long) offsetFromOldest;
+        const long long a = write_ - (long long) window_ + (long long) offsetFromOldest;
         if (a < 0) return 0.0f;
         return ring_[(std::size_t) (a & (kWindow - 1))];
     }
@@ -465,10 +485,11 @@ private:
     /// shape dcdsp_whammy.h's splice search uses, for the same reason: the
     /// full-resolution sweep is four times the work for the same answer.
     void analyse() {
-        if (write_ < (long long) kWindow) return;           // not primed yet
+        if (write_ < (long long) window_) return;           // not primed yet
+        ++analyses_;
         if (amp_ <= kAmpFloor) { confident_ = false; clarity_ = 0.0f; return; }
 
-        const int span = kWindow - maxLag_;                 // usable correlation length
+        const int span = window_ - maxLag_;                 // usable correlation length
         if (span < 32) { confident_ = false; return; }
 
         int bestLag = minLag_;
@@ -493,7 +514,16 @@ private:
         // scanned every shorter lag and a pure 110 Hz sine tracked as 1.6 kHz,
         // because a sine's normalised autocorrelation at a SHORT lag is
         // cos(2*pi*f*tau), which is near 1.0 for any small tau.
-        for (int k = 4; k >= 2; --k) {
+        //
+        // With a raised minHz (the diatonic harmonizer) the candidates go up to
+        // kWideSubmultiple: the coarse pass runs on an INTEGER lag grid, so the
+        // multiple whose lag lands nearest a whole number scores best, and that
+        // can be the 5th or 7th (F4 at 12 kHz is 34.4 samples; 5 x 34.4 = 172.0
+        // won, and the note tracked as C#2). Largest k first, so the shortest
+        // real period wins. The default geometry keeps 4, because the wider
+        // guard also turns some chords from a confident wrong answer into no
+        // answer, and basssynth's behaviour on a chord is pinned as it is.
+        for (int k = maxSubmultiple_; k >= 2; --k) {
             const int cand = (int) std::lround((double) refLag / (double) k);
             if (cand < minLag_ || cand >= refLag) continue;
             int best2 = cand;
@@ -576,8 +606,8 @@ private:
     float score(int lag, int span, int stride) const {
         double dot = 0.0, ea = 0.0, eb = 0.0;
         for (int i = 0; i < span; i += stride) {
-            const double a = (double) at(kWindow - span + i);
-            const double b = (double) at(kWindow - span + i - lag);
+            const double a = (double) at(window_ - span + i);
+            const double b = (double) at(window_ - span + i - lag);
             dot += a * b; ea += a * a; eb += b * b;
         }
         const double n = std::sqrt(ea * eb) + 1e-12;
@@ -587,11 +617,20 @@ private:
     static constexpr float kAmpFloor = 3.0e-4f;       // ~-70 dBFS: silence
     static constexpr float kClarityFloor = 0.60f;     // below this it is not a note
     static constexpr float kOctaveTolerance = 0.88f;  // prefer the shorter lag
+    static constexpr int kDefaultSubmultiple = 4;     // see the octave guard
+    static constexpr int kWideSubmultiple = 8;
+    /// Extra decimated samples past two periods of the lowest note, so the
+    /// correlation length never falls under a full period of it.
+    static constexpr int kWindowSlack = 32;
 
     double sr_ = 48000.0;
     double decSr_ = 12000.0;
     int decim_ = 4;
     int minLag_ = 8, maxLag_ = 240, hop_ = 240;
+    int window_ = kWindow;
+    double minHz_ = kMinHz;
+    int maxSubmultiple_ = kDefaultSubmultiple;
+    long long analyses_ = 0;
     std::vector<float> ring_;
     std::vector<float> full_;
     long long write_ = 0, fullWrite_ = 0;
@@ -878,10 +917,12 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Scale quantisation, shared by pitchcorrect (which snaps to it) and nothing
-// else yet. Bit masks over the 12 pitch classes, rooted at `key` (0 = C).
+// Scale quantisation, shared by pitchcorrect (which snaps to it) and the
+// diatonic harmonizer (which counts scale steps on it). Bit masks over the 12 pitch classes, rooted at `key` (0 = C).
 // ---------------------------------------------------------------------------
-enum class Scale { Chromatic = 0, Major = 1, Minor = 2, Pentatonic = 3, Blues = 4 };
+// HarmonicMinor is offered only by the diatonic harmonizer
+// (dcdsp_diatonicharm.h); pitchcorrect's picker stops at Blues.
+enum class Scale { Chromatic = 0, Major = 1, Minor = 2, Pentatonic = 3, Blues = 4, HarmonicMinor = 5 };
 
 inline unsigned scaleMask(Scale s) {
     switch (s) {
@@ -889,6 +930,7 @@ inline unsigned scaleMask(Scale s) {
         case Scale::Minor:      return 0b010110101101u;   // 0 2 3 5 7 8 10
         case Scale::Pentatonic: return 0b001010010101u;   // 0 2 4 7 9
         case Scale::Blues:      return 0b010011101001u;   // 0 3 5 6 7 10
+        case Scale::HarmonicMinor: return 0b100110101101u; // 0 2 3 5 7 8 11
         case Scale::Chromatic:
         default:                return 0b111111111111u;
     }

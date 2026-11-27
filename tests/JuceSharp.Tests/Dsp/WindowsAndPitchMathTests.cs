@@ -68,13 +68,14 @@ public sealed class WindowsAndPitchMathTests
     [Fact]
     public void Hann_WindowOverThePerWindowLimitIsNotKept()
     {
+        // Asserted on THIS length: the cache is process-wide and a parallel test may cache
+        // other lengths meanwhile, so a before/after byte total is not comparable (#39).
         var n = Windows.MaxCachedWindowSamples + 1;
-        var before = Windows.RetainedBytesForTest();
         var a = Windows.Hann(n);
         var b = Windows.Hann(n);
         Assert.NotSame(a, b);
         Assert.Equal(n, a.Length);
-        Assert.Equal(before, Windows.RetainedBytesForTest());
+        Assert.False(Windows.IsCachedForTest(n));
     }
 
     /// <summary>Many one-off long windows must not crowd out the short lengths every STFT asks for.</summary>
@@ -82,12 +83,13 @@ public sealed class WindowsAndPitchMathTests
     public void Hann_ShortLengthStaysCachedAfterManyDistinctLongLengths()
     {
         // Windows of this size are over the per-window limit: none of them may be kept, so the
-        // budget is as free afterwards as before and the short length below still fits.
-        var before = Windows.RetainedBytesForTest();
+        // short length below still fits. Asserted per length: the cache is process-wide and a
+        // parallel test may legitimately cache other lengths, so its total is not comparable.
         for (var i = 0; i < 400; i++)
             Assert.Equal(0f, Windows.Hann(70_000 + i)[0]);
 
-        Assert.Equal(before, Windows.RetainedBytesForTest());
+        for (var i = 0; i < 400; i++)
+            Assert.False(Windows.IsCachedForTest(70_000 + i));
         const int shortLength = 1237;
         Assert.Same(Windows.Hann(shortLength), Windows.Hann(shortLength));
     }

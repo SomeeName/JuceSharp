@@ -9,7 +9,7 @@ namespace JuceSharp.Tests;
 /// error code — it unwinds through the caller's C frames, which is undefined
 /// behaviour and in practice <c>std::terminate</c>. The ABI has a
 /// <c>guard()</c> helper for exactly this, and the list below names the 71 of the
-/// header's 238 exports that reach code which can throw. (Re-measure both numbers
+/// header's 239 exports that reach code which can throw. (Re-measure both numbers
 /// rather than carrying them forward — <see cref="TheHeaderExportCount_IsWhatThisFileClaims" />
 /// now does it for you. It was 23 of 148 when this lint was written and 36 of 162
 /// when the wave-2 audit corrected it, which was ALREADY stale the day it was

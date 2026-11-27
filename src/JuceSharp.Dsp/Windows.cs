@@ -85,6 +85,10 @@ public static class Windows
         return total;
     }
 
+    /// <summary>Test hook: whether the cache keeps a window of this exact length (per-length, so it is not
+    /// disturbed by other tests caching other lengths in this process).</summary>
+    internal static bool IsCachedForTest(int n, bool periodic = false) => Cache.ContainsKey((n, periodic));
+
     private static float[] Build(int n, bool periodic)
     {
         var w = new float[n];

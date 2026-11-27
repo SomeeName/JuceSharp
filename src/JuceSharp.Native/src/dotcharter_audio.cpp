@@ -238,6 +238,8 @@ T guardValue(const char* op, T onError, Fn&& fn)
 // device open reaches the app's log with the full list of device names the
 // driver actually offers. Static-init order is safe: emitLog only touches
 // constant-initialised atomics.
+static_assert((int) DCA_LOG_INFO  == dotcharter::AudioEngine::kLogInfo,
+              "AudioEngine::kLogInfo must mirror dca_log_level");
 static_assert((int) DCA_LOG_WARN  == dotcharter::AudioEngine::kLogWarn,
               "AudioEngine::kLogWarn must mirror dca_log_level");
 static_assert((int) DCA_LOG_ERROR == dotcharter::AudioEngine::kLogError,
@@ -1274,6 +1276,8 @@ DCA_API dca_status DCA_CALL dca_engine_reconfigure(
             // Sanity: confirm a device is actually open after the swap.
             if (dm.getCurrentAudioDevice() == nullptr)
                 err = "Reconfigure left no audio device open.";
+            else
+                e->impl.rememberRequestedSetup();
         }
         catch (const std::exception& ex) { err = juce::String("reconfigure threw: ") + ex.what(); }
         catch (...)                      { err = "reconfigure threw unknown exception"; }
@@ -1283,6 +1287,40 @@ DCA_API dca_status DCA_CALL dca_engine_reconfigure(
     {
         emitLog(DCA_LOG_ERROR, err.toRawUTF8());
         return DCA_ERR_DEVICE;
+    }
+    return DCA_OK;
+}
+
+// ABI v52 (DotCharter #1055): reopen the current device in place after a
+// replug. The work is AudioEngine::reopenDevice; this wrapper adds the lifecycle
+// lock, the message-thread hop and the status mapping.
+DCA_API dca_status DCA_CALL dca_engine_reopen_device(dca_engine_t handle)
+{
+    auto* e = reinterpret_cast<Engine*>(handle);
+    if (!e) return DCA_ERR_INVALID_ARG;
+
+    // W4-D73: see dca_engine_start. Reopening opens a device, which an offline
+    // render checked was not happening. Refuse rather than wait.
+    dotcharter::AudioEngine::DeviceLifecycleLock lifecycle(e->impl);
+    if (! lifecycle.held())
+    {
+        emitLog(DCA_LOG_WARN, "dca_engine_reopen_device refused: an offline render is in progress");
+        return DCA_ERR_DEVICE;
+    }
+
+    juce::String err;
+    bool wrongDevice = false;
+    JuceHost::instance().callSync([&]
+    {
+        try { err = e->impl.reopenDevice(&wrongDevice); }
+        catch (const std::exception& ex) { err = juce::String("reopen threw: ") + ex.what(); }
+        catch (...)                      { err = "reopen threw an unknown exception"; }
+    });
+
+    if (err.isNotEmpty())
+    {
+        emitLog(DCA_LOG_ERROR, (juce::String("dca_engine_reopen_device: ") + err).toRawUTF8());
+        return wrongDevice ? DCA_ERR_NOT_FOUND : DCA_ERR_DEVICE;
     }
     return DCA_OK;
 }
@@ -1507,6 +1545,8 @@ DCA_API dca_status DCA_CALL dca_engine_set_device_type(
             }
             if (dm.getCurrentAudioDevice() == nullptr)
                 err = "set_device_type left no audio device open.";
+            else
+                e->impl.rememberRequestedSetup();
         }
         catch (const std::exception& ex) { err = juce::String("set_device_type threw: ") + ex.what(); }
         catch (...)                      { err = "set_device_type threw unknown exception"; }
@@ -2386,6 +2426,33 @@ DCA_API dca_status DCA_CALL dca_engine_clear_scheduled_clicks(dca_engine_t handl
     auto* e = reinterpret_cast<Engine*>(handle);
     if (!e) return DCA_ERR_INVALID_ARG;
     e->impl.clearScheduledClicks();
+    return DCA_OK;
+}
+
+// ---- Click levels per group (ABI v53) -------------------------------------
+
+DCA_API dca_status DCA_CALL dca_engine_set_click_gain(dca_engine_t handle,
+                                                      int32_t click_group,
+                                                      float gain)
+{
+    auto* e = reinterpret_cast<Engine*>(handle);
+    if (!e) return DCA_ERR_INVALID_ARG;
+    if (click_group < 0 || click_group >= dotcharter::AudioEngine::kClickGroups) return DCA_ERR_INVALID_ARG;
+    // The negated range check also refuses NaN.
+    if (!(gain >= 0.0f && gain <= 4.0f)) return DCA_ERR_INVALID_ARG;
+    e->impl.setClickGroupGain(click_group, gain);
+    return DCA_OK;
+}
+
+DCA_API dca_status DCA_CALL dca_engine_get_click_gain(dca_engine_t handle,
+                                                      int32_t click_group,
+                                                      float* out_gain)
+{
+    if (out_gain) *out_gain = 0.0f;
+    auto* e = reinterpret_cast<Engine*>(handle);
+    if (!e || !out_gain) return DCA_ERR_INVALID_ARG;
+    if (click_group < 0 || click_group >= dotcharter::AudioEngine::kClickGroups) return DCA_ERR_INVALID_ARG;
+    *out_gain = e->impl.getClickGroupGain(click_group);
     return DCA_OK;
 }
 

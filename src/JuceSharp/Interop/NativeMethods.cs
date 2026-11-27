@@ -119,7 +119,7 @@ internal static class NativeMethods
     ///         The v19 pair is seat 0's bridge.
     ///     </para>
     /// </summary>
-    internal const uint   ExpectedAbiVersion = 51;
+    internal const uint   ExpectedAbiVersion = 53;
 
     /// <summary>Mirrors <c>DCA_MAX_PLAYERS</c>: how many independent live-input
     /// rigs (seats) the native engine hosts. Each has its own DSP chain, VST3
@@ -355,6 +355,10 @@ internal static class NativeMethods
         int bufferFrames,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? outputDeviceId,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string? inputDeviceId);
+
+    // ABI v52 (DotCharter #1055): reopen the current device in place after a replug.
+    [DllImport(LibName, EntryPoint = "dca_engine_reopen_device", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern DcaStatus EngineReopenDevice(nint engine);
 
     [DllImport(LibName, EntryPoint = "dca_engine_set_device_type", CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus EngineSetDeviceType(
@@ -690,6 +694,13 @@ internal static class NativeMethods
 
     [DllImport(LibName, EntryPoint = "dca_engine_play_click", CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus EnginePlayClick(nint engine, int clickType);
+
+    // ABI v53: separate levels for the metronome ticks and the clap.
+    [DllImport(LibName, EntryPoint = "dca_engine_set_click_gain", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern DcaStatus EngineSetClickGain(nint engine, int clickGroup, float gain);
+
+    [DllImport(LibName, EntryPoint = "dca_engine_get_click_gain", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern DcaStatus EngineGetClickGain(nint engine, int clickGroup, out float gain);
 
     // ABI v26: sample-accurate click scheduling on the output render clock.
     [DllImport(LibName, EntryPoint = "dca_engine_get_render_clock", CallingConvention = CallingConvention.Cdecl)]

@@ -18,6 +18,7 @@
 
 #include "../cores/dcdsp_basssynth.h"
 #include "../cores/dcdsp_detune.h"
+#include "../cores/dcdsp_diatonicharm.h"
 #include "../cores/dcdsp_pitchcorrect.h"
 #include "../cores/dcdsp_twelvestring.h"
 
@@ -258,10 +259,59 @@ private:
     dcdsp::BassSynthParams p_{}; ParamMailbox<dcdsp::BassSynthParams> mail_;
 };
 
+// ---------------------------------------------------------------------------
+// diatonicharm — key-aware harmonizer (dcdsp_diatonicharm.h)
+// ---------------------------------------------------------------------------
+class DiatonicHarmModule : public DspModule
+{
+public:
+    void prepare(double sr, int mb, int nch) override { core_.prepare(sr, mb, nch); }
+    void reset() override { core_.reset(); }
+    bool setParam(const char* id, float v) override
+    {
+        if (! finite(v)) return false;
+        if (!std::strcmp(id, "key")) p_.key = v;
+        else if (!std::strcmp(id, "scale")) p_.scale = v;
+        else if (!std::strcmp(id, "interval")) p_.interval = v;
+        else if (!std::strcmp(id, "interval2")) p_.interval2 = v;
+        else if (!std::strcmp(id, "level")) p_.level = v;
+        else if (!std::strcmp(id, "level2")) p_.level2 = v;
+        else if (!std::strcmp(id, "mix")) p_.mix = v;
+        else return false;
+        mail_.publish(p_);
+        return true;
+    }
+    bool getParam(const char* id, float& out) const override
+    {
+        if (!std::strcmp(id, "key")) out = p_.key;
+        else if (!std::strcmp(id, "scale")) out = p_.scale;
+        else if (!std::strcmp(id, "interval")) out = p_.interval;
+        else if (!std::strcmp(id, "interval2")) out = p_.interval2;
+        else if (!std::strcmp(id, "level")) out = p_.level;
+        else if (!std::strcmp(id, "level2")) out = p_.level2;
+        else if (!std::strcmp(id, "mix")) out = p_.mix;
+        else return false;
+        return true;
+    }
+    void process(float* const* ch, int nch, int n) override
+    { mail_.applyPending(core_); core_.process(ch, nch, n); }
+    // Zero, and that is the point of this pedal: the dry guitar passes
+    // straight through. Only the added voice is late (the core's
+    // wetLatencySamples()), and PDC must not delay the rest of the rig for it.
+    int latencySamples() const override { return 0; }
+    const char* typeId() const override { return "diatonicharm"; }
+    void* coreForTest() override { return &core_; }
+
+private:
+    dcdsp::DiatonicHarmCore   core_;
+    dcdsp::DiatonicHarmParams p_{}; ParamMailbox<dcdsp::DiatonicHarmParams> mail_;
+};
+
 std::unique_ptr<DspModule> makeDetune()       { return std::make_unique<DetuneModule>(); }
 std::unique_ptr<DspModule> makePitchCorrect() { return std::make_unique<PitchCorrectModule>(); }
 std::unique_ptr<DspModule> makeTwelveString() { return std::make_unique<TwelveStringModule>(); }
 std::unique_ptr<DspModule> makeBassSynth()    { return std::make_unique<BassSynthModule>(); }
+std::unique_ptr<DspModule> makeDiatonicHarm() { return std::make_unique<DiatonicHarmModule>(); }
 
 } // namespace
 
@@ -311,6 +361,24 @@ void appendPitchGear(std::vector<Entry>& out)
           { "dryMix", "Dry", 0.0f, 1.0f, 0.3f },
           { "synthMix", "Synth", 0.0f, 1.0f, 0.7f } } },
         &makeBassSynth, kCategoryPitch });
+
+    // Interval labels follow detail::kIntervalSteps; interval2 adds "Off" in
+    // front. Scale labels follow DiatonicHarmCore::kScales.
+    out.push_back({ { "diatonicharm", "Diatonic Harmonizer",
+        { { "key", "Key", 0.0f, 11.0f, 0.0f,
+            { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" } },
+          { "scale", "Scale", 0.0f, 5.0f, 0.0f,
+            { "Major", "Natural Minor", "Harmonic Minor", "Pentatonic", "Blues", "Chromatic" } },
+          { "interval", "Interval", 0.0f, 9.0f, 5.0f,
+            { "Octave Down", "6th Down", "5th Down", "4th Down", "3rd Down",
+              "3rd Up", "4th Up", "5th Up", "6th Up", "Octave Up" } },
+          { "interval2", "Voice 2", 0.0f, 10.0f, 0.0f,
+            { "Off", "Octave Down", "6th Down", "5th Down", "4th Down", "3rd Down",
+              "3rd Up", "4th Up", "5th Up", "6th Up", "Octave Up" } },
+          { "level", "Voice 1 Level", 0.0f, 1.0f, 1.0f },
+          { "level2", "Voice 2 Level", 0.0f, 1.0f, 0.8f },
+          { "mix", "Mix", 0.0f, 1.0f, 0.5f } } },
+        &makeDiatonicHarm, kCategoryPitch });
 }
 
 } // namespace dcrig

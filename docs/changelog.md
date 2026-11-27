@@ -7,6 +7,38 @@ The version lives in `Directory.Build.props` at the repository root (one
 it requires, because the managed wrapper demands exact equality and refuses a
 stale `juce_sharp.dll`.
 
+## 1.5.0 (unreleased)
+
+**ABI v53.**
+
+- **Diatonic harmonizer pedal (`diatonicharm`)** — a new pitch-drawer module.
+  Key and scale are set by hand and the added voice stays in them: "a 3rd up"
+  is 3 or 4 semitones depending on the note. Intervals 3rd to octave, up or
+  down, an optional second voice, major, natural minor, harmonic minor,
+  pentatonic, blues and chromatic. The dry guitar is not delayed (the node
+  reports zero latency); the added voice is about 18 ms late. No ABI change.
+  `AutocorrTracker::prepare(rate, minHz)`, `HarmonizerCore::setShiftRatio` and
+  `setSearchFloorMs` are new; the default behaviour of both is unchanged.
+
+- **Separate levels for the metronome and the clap** —
+  `dca_engine_set_click_gain` / `dca_engine_get_click_gain` and
+  `JuceAudioEngine.SetClickGain(JuceClickGroup, float)` /
+  `GetClickGain` set the level of the metronome ticks and of the clap on their
+  own (1 = the built-in level, 0 = silent, at most 4). Lock-free, safe while
+  audio runs. The level belongs to the engine: a host that creates a new engine
+  sets it again.
+
+- **Reopen the device in place after a replug** —
+  `dca_engine_reopen_device` / `JuceAudioEngine.ReopenDevice()` closes the
+  device, rescans the driver and opens the setup the app last asked for again on
+  the same engine (not the default device the driver fell back to after the
+  unplug), so sources, stems, plug-ins and seat settings stay loaded. A device
+  that comes back at another rate is re-prepared like a reconfigure, and the
+  streaming mirror is reopened. It fails cleanly (`NotOpened`, reason logged)
+  when the device is not back yet, an offline render holds the device, or the
+  engine is stopped, and returns `OtherDeviceOpened` (device closed again) when
+  the driver opened a different device.
+
 ## 1.4.3 (2026-11-22)
 
 **ABI v51** (unchanged).

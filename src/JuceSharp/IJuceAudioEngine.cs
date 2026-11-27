@@ -67,6 +67,9 @@ public interface IJuceAudioEngine : IDisposable
     /// <inheritdoc cref="JuceAudioEngine.Reconfigure(int, int, string, string)" />
     void Reconfigure(int sampleRate, int bufferFrames, string? outputDeviceId, string? inputDeviceId);
 
+    /// <inheritdoc cref="JuceAudioEngine.ReopenDevice" />
+    JuceDeviceReopenResult ReopenDevice();
+
     /// <inheritdoc cref="JuceAudioEngine.SetDeviceType(string, string, string, uint, uint)" />
     void SetDeviceType(string? typeName,
                        string? outputDeviceId = null,
@@ -153,6 +156,12 @@ public interface IJuceAudioEngine : IDisposable
 
     /// <inheritdoc cref="JuceAudioEngine.PlayClick(JuceClickType)" />
     void PlayClick(JuceClickType clickType);
+
+    /// <inheritdoc cref="JuceAudioEngine.SetClickGain(JuceClickGroup, float)" />
+    bool SetClickGain(JuceClickGroup group, float gain);
+
+    /// <inheritdoc cref="JuceAudioEngine.GetClickGain(JuceClickGroup)" />
+    float GetClickGain(JuceClickGroup group);
 
     /// <inheritdoc cref="JuceAudioEngine.ScheduleClick(int, long)" />
     void ScheduleClick(int clickType, long renderFrame);

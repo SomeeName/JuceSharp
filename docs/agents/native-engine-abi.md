@@ -109,6 +109,58 @@ bounded and lossless; sustained back-pressure surfaces as `room == 0`, and the
 drop is accounted on the PRODUCER side (`dca_engine_get_midi_timing_stats`'
 `dropped`), which is where a diagnostician should look.
 
+## ABI v53 — separate levels for the metronome and the clap (DotCharter #1064)
+
+- `dca_engine_set_click_gain(engine, click_group, gain)` sets one click group's
+  level: `DCA_CLICK_GROUP_METRONOME` (0, click types 0 and 1) or
+  `DCA_CLICK_GROUP_CLAP` (1, click type 2). Linear, 1.0 = the built-in level and
+  the engine-start value, 0.0 = silent, at most 4.0; NaN, negative, above 4 or
+  an unknown group is `DCA_ERR_INVALID_ARG`. `dca_engine_get_click_gain` reads it
+  back (`*out_gain` = 0 on failure).
+- Lock-free: a relaxed `std::atomic<float>` per group, read by `mixClickBus`
+  once per block and multiplied with the internal master click gain. A group
+  at 0 still ages its voices, so a later unmute is not blocked by stuck slots.
+- Rebuild: the level lives in the `AudioEngine`. Reconfigure and reopen keep it;
+  a destroyed and recreated engine starts at 1.0 again, so the host replays it.
+- Evidence: `AbiV53Tests` (exports, defaults, refusals), the binding rows in
+  `NativeMethodsTests`, and the RT scenario `RtClickGroupGainsAreSeparate`
+  (each level silences only its own clicks; half the level gives half the peak).
+
+## ABI v52 — reopen the device in place after a replug (DotCharter #1055)
+
+- **One additive export:** `dca_engine_reopen_device(engine)`. On the message
+  thread (`callSync`), `AudioEngine::reopenDevice` closes the device, calls
+  `scanForDevices()` on the current type (for ASIO, `createDevice` then loads
+  the driver again) and opens `requestedSetup_`, channel masks included: the
+  setup of the last successful start, reconfigure or `set_device_type`
+  (`rememberRequestedSetup`), NOT JUCE's current setup. After a WASAPI unplug
+  JUCE closes the dead device and opens the default one, so its current setup
+  can name the speakers. After the open the engine compares the device names
+  that opened with the requested ones; a mismatch closes the device again and
+  returns `DCA_ERR_NOT_FOUND`, so the host replaces the engine instead of
+  calling the wrong device a recovery. Sources, stems, plug-ins and bus/seat state stay: it is the same
+  engine. `dca_engine_reconfigure` cannot do this, because JUCE's
+  `setAudioDeviceSetup` returns early when the setup is unchanged and a device
+  object still exists, dead or not.
+- **What follows the new device:** the audio callback stays registered, so
+  `audioDeviceAboutToStart` -> `prepareMasterBus` re-prepares everything for the
+  new rate and block size exactly as after a reconfigure (a replugged interface
+  can come back at another rate). The streaming mirror is closed and reopened at
+  the new rate; a mirror that cannot come back is logged and does not fail the call.
+- **Failure:** `DCA_ERR_DEVICE` with the reason logged when the open fails, when
+  an offline render holds the `DeviceLifecycleLock` (try-lock, never waits), or
+  when the engine is not running (never started, or stopped: `stop()` removed
+  the callback), or when the driver type is no longer the requested one. After a
+  failed open the device stays CLOSED and the next call tries the same
+  requested setup again. Another device opened: `DCA_ERR_NOT_FOUND`
+  (`JuceDeviceReopenResult.OtherDeviceOpened`). NULL handle: `DCA_ERR_INVALID_ARG`.
+- **Not on the audio path:** no callback code changed. `AbiV52Tests` (export,
+  null handle, the render clock restarts from zero, which only a new device
+  session does, then runs again, engine state kept, a stopped engine is
+  refused, the status-to-result mapping). The null device has one device name,
+  so the fallback-device case cannot be simulated natively. A real replug was not
+  tested by the tests; the host falls back to destroying and recreating the engine.
+
 ## ABI v51 — seat routing for the chart sound (DotCharter #751)
 
 - **Four additive exports:** `dca_engine_chart_source_set_route_mask_for_player` /

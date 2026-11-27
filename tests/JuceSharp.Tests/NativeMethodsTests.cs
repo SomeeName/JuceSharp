@@ -190,6 +190,11 @@ public sealed class NativeMethodsTests
     // v50: one sandbox bridge per seat
     [InlineData(nameof(NativeMethods.EngineSetRemoteBridgeForPlayer), "dca_engine_set_remote_bridge_for_player")]
     [InlineData(nameof(NativeMethods.EngineGetRemoteBridgeStatsForPlayer), "dca_engine_get_remote_bridge_stats_for_player")]
+    // v52: reopen the current device in place after a replug
+    [InlineData(nameof(NativeMethods.EngineReopenDevice), "dca_engine_reopen_device")]
+    // v53: separate levels for the metronome and the clap
+    [InlineData(nameof(NativeMethods.EngineSetClickGain), "dca_engine_set_click_gain")]
+    [InlineData(nameof(NativeMethods.EngineGetClickGain), "dca_engine_get_click_gain")]
     public void EveryEngineWaveAndV35Export_HasABindingNamedAfterIt(string member, string entryPoint)
     {
         var m = typeof(NativeMethods).GetMethod(member, BindingFlags.NonPublic | BindingFlags.Static);

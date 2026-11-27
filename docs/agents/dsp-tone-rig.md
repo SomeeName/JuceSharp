@@ -54,6 +54,8 @@ Read its header before touching it — it encodes the reason, not just the code.
 
 ## The 2026-09 gear wave: per-category gear files (57 → 100 types; 101 with `rsamp`)
 
+(102 since `diatonicharm`, DotCharter #1082, appended to `PitchGear.cpp`.)
+
 The nine palette drawers each gained modules on 2026-09-11/12, one Opus agent per
 drawer, and the layout that made nine agents possible without a merge war is
 now the rule for ANY new module:
@@ -128,7 +130,7 @@ now the rule for ANY new module:
   partition of latency, 385 ns/sample at a 2 s IR — the cab's DIRECT FIR stays
   because its zero-latency contract cannot survive a partition, see the cab
   bullet), and `MasterLimiter.h`'s sliding-minimum design re-implemented as the
-  `limiter` core. Every tracker-based pitch module (`pitchcorrect`, `basssynth`)
+  `limiter` core. Every tracker-based pitch module (`pitchcorrect`, `basssynth`, `diatonicharm`)
   carries its own native autocorrelation tracker — the managed CQT/YIN are
   NOT reachable from the callback.
 - **New param SHAPES the pedalboard UI has never rendered:** a string param

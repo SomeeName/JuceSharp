@@ -45,6 +45,7 @@ public sealed class FakeJuceAudioEngine : IJuceAudioEngine
     public void Start() => Record("Start");
     public void Stop() => Record("Stop");
     public void Reconfigure(int sampleRate, int bufferFrames, string outputDeviceId, string inputDeviceId) => Record("Reconfigure");
+    public JuceDeviceReopenResult ReopenDevice() { Record("ReopenDevice"); return JuceDeviceReopenResult.Reopened; }
     public void SetDeviceType(string typeName, string outputDeviceId, string inputDeviceId, uint outputChannelMask, uint inputChannelMask) => Record("SetDeviceType");
     public void SetMonitorGain(float gain) => Record("SetMonitorGain");
     public void SetInputGain(float gain) => Record("SetInputGain");
@@ -74,6 +75,8 @@ public sealed class FakeJuceAudioEngine : IJuceAudioEngine
     public void ScheduleClick(int clickType, long renderFrame) => Record("ScheduleClick");
     public void ScheduleClick(JuceSharp.JuceClickType clickType, long renderFrame) => Record("ScheduleClick");
     public void ClearScheduledClicks() => Record("ClearScheduledClicks");
+    public bool SetClickGain(JuceSharp.JuceClickGroup group, float gain) { Record("SetClickGain"); return default; }
+    public float GetClickGain(JuceSharp.JuceClickGroup group) { Record("GetClickGain"); return default; }
     public bool TryGetRenderClock(out long renderFrames, out long hostTicks) { Record("TryGetRenderClock"); renderFrames = default; hostTicks = default; return default; }
     public bool TryGetXrunStats(out JuceSharp.XrunStats stats) { Record("TryGetXrunStats"); stats = default; return default; }
     public bool ResetXrunStats() { Record("ResetXrunStats"); return default; }

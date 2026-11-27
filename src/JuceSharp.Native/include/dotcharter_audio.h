@@ -221,7 +221,11 @@ extern "C" {
 // master), so a host that never calls them hears exactly v50. The v38
 // dca_engine_set_instrument_route is now a one-seat view of the mask. Four
 // additive exports; no struct or signature changed.
-#define DCA_ABI_VERSION 51
+// v52: reopen the device in place after a replug (dca_engine_reopen_device).
+// v53: separate levels for the metronome and the clap (DotCharter #1064):
+// dca_engine_set_click_gain / dca_engine_get_click_gain and the DCA_CLICK_GROUP_*
+// values. Two additive exports; no struct or signature changed.
+#define DCA_ABI_VERSION 53
 
 // ---- Per-player live-input rigs (ABI v28) ---------------------------------
 // The engine hosts DCA_MAX_PLAYERS independent live-input rigs ("seats"). Each
@@ -433,6 +437,34 @@ DCA_API dca_status DCA_CALL dca_engine_reconfigure(
     int32_t      buffer_frames,
     const char*  output_device_id,
     const char*  input_device_id);
+
+// ABI v52 (DotCharter #1055): reopen the device in place after a replug.
+// Closes the device, rescans the current driver type (for ASIO this loads the
+// driver again) and opens the setup the app last asked for (the last successful
+// dca_engine_start, dca_engine_reconfigure or dca_engine_set_device_type):
+// device names, channel masks, rate and buffer. Not JUCE's current setup: after
+// a WASAPI unplug JUCE has already moved to the default device. Sources, stems, plug-ins and every bus/seat setting stay, so this is
+// much faster than destroying and recreating the engine. dca_engine_reconfigure
+// cannot do this: while JUCE still holds the dead device object the setup looks
+// unchanged and it returns without reopening anything.
+//   * The device may come back at a different rate (the old one is gone from
+//     its list): the engine re-prepares for it exactly as after a reconfigure.
+//     Read dca_engine_get_sample_rate afterwards.
+//   * The streaming mirror is closed and reopened at the new rate; a mirror
+//     that cannot come back is logged and does not fail the call.
+//   * DCA_ERR_DEVICE, with the reason on the log callback, when the device
+//     cannot be opened (not back yet), when an offline render holds the device
+//     (refused, never waited for), or when the engine is not running. After a
+//     failed open the device stays CLOSED and the setup is remembered, so a
+//     later call tries the same setup again; destroying the engine stays a
+//     valid fallback.
+//   * DCA_ERR_NOT_FOUND when a device opened but it is not the one asked for
+//     (the driver picked another one). It is closed again; the caller should
+//     replace the engine.
+//   * NULL handle: DCA_ERR_INVALID_ARG.
+// Thread: any; the work is marshalled onto the JUCE message thread and the
+// call blocks until the device is open or the open failed.
+DCA_API dca_status DCA_CALL dca_engine_reopen_device(dca_engine_t engine);
 
 // In-place host swap (ABI v12). Switch the AudioDeviceManager to a different
 // AudioIODeviceType (e.g. from ASIO to "Windows Audio (Exclusive Mode)") and
@@ -1161,6 +1193,27 @@ DCA_API dca_status DCA_CALL dca_engine_schedule_click(dca_engine_t engine,
 // does not, so a stale queue would otherwise fire into silence — or, worse,
 // against the wrong song position.
 DCA_API dca_status DCA_CALL dca_engine_clear_scheduled_clicks(dca_engine_t engine);
+
+// ---- Click levels per group (ABI v53) -------------------------------------
+// The metronome ticks (click types 0 and 1) and the clap (click type 2) each
+// have their own level, so a user can turn one down without the other.
+#define DCA_CLICK_GROUP_METRONOME 0
+#define DCA_CLICK_GROUP_CLAP      1
+// Set the level of one click group. `gain` is linear: 1.0 = the built-in level
+// (the engine-start value), 0.0 = silent; at most 4.0. Lock-free: safe from any
+// thread while audio runs, and it applies from the next audio block, also to
+// clicks that are already sounding. Returns DCA_ERR_INVALID_ARG for a NULL
+// engine, an unknown group, or a gain that is negative, above 4.0 or not a
+// number. The level belongs to this engine: a host that destroys and creates
+// the engine again must set it again; an in-place reconfigure or reopen keeps it.
+DCA_API dca_status DCA_CALL dca_engine_set_click_gain(dca_engine_t engine,
+                                                      int32_t click_group,
+                                                      float gain);
+// Read one click group's level back. `*out_gain` is 0 on every failure.
+// DCA_ERR_INVALID_ARG for a NULL engine, an unknown group or a NULL out pointer.
+DCA_API dca_status DCA_CALL dca_engine_get_click_gain(dca_engine_t engine,
+                                                      int32_t click_group,
+                                                      float* out_gain);
 
 // ---- Dropout / xrun counters + device health ----------------------------
 // A REAL dropout counter, measured inside the audio callback, replacing the

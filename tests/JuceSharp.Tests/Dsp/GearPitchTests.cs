@@ -7,8 +7,9 @@ namespace JuceSharp.Tests.Dsp;
 
 /// <summary>
 /// The 2026-09 PITCH drawer: <c>detune</c>, <c>pitchcorrect</c>,
-/// <c>twelvestring</c> and <c>basssynth</c> (<c>src/dsp/gear/PitchGear.cpp</c>
-/// over four new <c>cores/dcdsp_*.h</c> and the shared building blocks in
+/// <c>twelvestring</c> and <c>basssynth</c>, plus <c>diatonicharm</c>
+/// (DotCharter #1082) (<c>src/dsp/gear/PitchGear.cpp</c> over their
+/// <c>cores/dcdsp_*.h</c> and the shared building blocks in
 /// <c>cores/dcdsp_detail_pitchgear.h</c>).
 ///
 /// <para>Everything here renders through the SHIPPING wiring — the catalogue
@@ -60,7 +61,7 @@ public sealed class GearPitchTests : IDisposable
 
     /// Every module this file owns. The order is the catalogue's.
     public static readonly string[] PitchModules =
-        ["detune", "pitchcorrect", "twelvestring", "basssynth"];
+        ["detune", "pitchcorrect", "twelvestring", "basssynth", "diatonicharm"];
 
     public static TheoryData<string> EachModule
     {
@@ -234,7 +235,7 @@ public sealed class GearPitchTests : IDisposable
     // ======================================================================
 
     [NativeAvailableFact]
-    public void AllFourPitchModules_AreInThePitchDrawer_WithLabelledDiscretes()
+    public void EveryPitchModule_IsInThePitchDrawer_WithLabelledDiscretes()
     {
         foreach (var id in PitchModules)
         {
@@ -260,6 +261,13 @@ public sealed class GearPitchTests : IDisposable
         AssertNamed("pitchcorrect", "formant", "Off", "Preserve");
         AssertNamed("basssynth", "waveform", "Square", "Saw", "Sub-Sine", "PWM");
         AssertNamed("basssynth", "octave", "-2", "-1", "0");
+        AssertNamed("diatonicharm", "key", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B");
+        AssertNamed("diatonicharm", "scale",
+            "Major", "Natural Minor", "Harmonic Minor", "Pentatonic", "Blues", "Chromatic");
+        AssertNamed("diatonicharm", "interval", "Octave Down", "6th Down", "5th Down", "4th Down", "3rd Down",
+            "3rd Up", "4th Up", "5th Up", "6th Up", "Octave Up");
+        AssertNamed("diatonicharm", "interval2", "Off", "Octave Down", "6th Down", "5th Down", "4th Down",
+            "3rd Down", "3rd Up", "4th Up", "5th Up", "6th Up", "Octave Up");
 
         void AssertNamed(string module, string param, params string[] labels)
         {
@@ -444,6 +452,8 @@ public sealed class GearPitchTests : IDisposable
         { "twelvestring", "octaveLevel=1;unisonLevel=1",           "mix",         0f, 1f },
         { "twelvestring", "unisonLevel=0;mix=1",                   "octaveLevel", 0f, 1f },
         { "basssynth",    "waveform=1;octave=1;dryMix=0",          "synthMix",    0f, 1f },
+        { "diatonicharm", "interval=5;level=1",                    "mix",         0f, 1f },
+        { "diatonicharm", "interval=5;mix=1",                      "level",       0f, 1f },
         // The DELAY TAPS are NOT in this theory and that is deliberate: this
         // metric measures "how far toward the new setting", and moving a tap
         // half a period through a periodic signal is already maximally
@@ -1096,6 +1106,55 @@ public sealed class GearPitchTests : IDisposable
             return -1;
         }
     }
+    // ======================================================================
+    // diatonicharm — "Diatonic Harmonizer" (DotCharter #1082). The interval
+    // table, the glide and the measured voice delay are pinned natively in
+    // tests/dsp/diatonic_harmonizer_test.cpp; these go through the shipping
+    // row, adapter and chain.
+    // ======================================================================
+
+    /// <summary>
+    ///     "A 3rd up" follows the key: in C major it is a minor 3rd on D (D -> F)
+    ///     and a major 3rd on C (C -> E), and the same D in D major gets a major
+    ///     3rd (D -> F#). A fixed-semitone harmonizer gets one of the three wrong.
+    /// </summary>
+    [NativeAvailableTheory]
+    [InlineData("key=0;scale=0", 261.63, 329.63, "C major: C -> E")]
+    [InlineData("key=0;scale=0", 293.66, 349.23, "C major: D -> F")]
+    [InlineData("key=2;scale=0", 293.66, 369.99, "D major: D -> F#")]
+    [InlineData("key=9;scale=1", 329.63, 392.00, "A minor: E -> G")]
+    [InlineData("key=9;scale=2", 329.63, 415.30, "A harmonic minor: E -> G#")]
+    public void DiatonicHarm_AThirdUp_StaysInTheKey(string key, double played, double harmony, string what)
+    {
+        Fresh("diatonicharm", key + ";interval=5;interval2=0;level=1;mix=1");
+        var y = RenderAll(Sine(played, 0.3f, Sr), 4800, Sr, 20);   // 2 s
+        var semitone = harmony * (Math.Pow(2.0, 1.0 / 12.0) - 1.0);
+        var settled = PeakNear(y, harmony - 1.5 * semitone, harmony + 1.5 * semitone, Sr, Sr / 2, Sr);
+        _out.WriteLine($"diatonicharm {what}: {played:F2} Hz -> {settled:F2} Hz (want {harmony:F2})");
+        Assert.True(Math.Abs(settled - harmony) < 0.25 * semitone,
+            $"{what}: the harmony landed at {settled:F2} Hz, not {harmony:F2}");
+    }
+
+    /// <summary>
+    ///     The dry guitar is not delayed: the node reports zero latency, and with
+    ///     both voices at level 0 the output is exactly half the input on the
+    ///     same sample while the tracker and both shifters keep running.
+    /// </summary>
+    [NativeAvailableFact]
+    public void DiatonicHarm_DryPath_HasNoDelay()
+    {
+        var n = Fresh("diatonicharm", "level=0;level2=0;interval2=8;mix=0.5");
+        Assert.Equal(Ok, DspGetNodeLatency(H, n, out var latency));
+        Assert.Equal(0, latency);
+
+        var stim = Sine(196.0, 0.3f, Sr);
+        var y = RenderAll(stim, 1024, Sr, 48);
+        double worst = 0;
+        for (var i = 0; i < y.Length; i++) worst = Math.Max(worst, Math.Abs(y[i] - 0.5f * stim(i)));
+        _out.WriteLine($"diatonicharm dry path: largest difference from 0.5 x input {worst:E2}");
+        Assert.True(worst < 1e-6, $"the dry half is not the undelayed input (max diff {worst:E2})");
+    }
+
     /// <summary>
     ///     No <c>std::lround(v)</c> on a value this drawer has not already
     ///     refused as non-finite — the sibling of

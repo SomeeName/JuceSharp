@@ -209,6 +209,30 @@ public:
         applyDerived();
     }
 
+    /// Widen the similarity search to at least `ms` either side, in BOTH
+    /// latency modes. Call before prepare(); 0 (the default) leaves the
+    /// geometry exactly as the `harmonizer` pedal has it.
+    ///
+    /// Why it exists: the search must span a whole period of the lowest note,
+    /// or it cannot find a period-aligned splice. Worse than a warble, a search
+    /// narrower than the per-grain hop difference simply UNDOES the shift: the
+    /// low-latency mode's +/-1.5 ms search returned a D3 at its own pitch. A
+    /// floor of half the lowest period keeps the short 12 ms window and adds
+    /// only the extra search to the latency.
+    void setSearchFloorMs(double ms) noexcept {
+        searchFloorMs_ = (ms > 0.0 && ms < 20.0) ? ms : 0.0;
+    }
+
+    /// Set the shift ratio directly, bypassing the `semitones` param, for a
+    /// caller that glides the pitch itself and calls process() one frame at a
+    /// time (dcdsp_diatonicharm.h). Same [0.5, 2] range as the param; a NaN
+    /// means unity. Costs one division, so it is safe once per sample.
+    void setShiftRatio(float r) noexcept {
+        if (!(r == r)) r = 1.f;
+        ratio_ = std::max(0.5f, std::min(2.f, r));
+        applyDerived();
+    }
+
     // -----------------------------------------------------------------------
     // In-place block processing.  wet = pitch-shifted; blended with dry by mix.
     // -----------------------------------------------------------------------
@@ -337,6 +361,10 @@ private:
         delta_ = lowLatency_ ? (N / 8)
                              : std::max(N / 4, (int)std::ceil(0.008 * sampleRate_));
         if (delta_ < 8) delta_ = 8;
+        // A caller's floor (setSearchFloorMs), in both modes. It is applied
+        // here, so prepare()'s worst-case ring sizing already includes it.
+        if (searchFloorMs_ > 0.0)
+            delta_ = std::max(delta_, (int)std::ceil(searchFloorMs_ * 0.001 * sampleRate_));
 
         selectHann();
 
@@ -685,6 +713,7 @@ private:
     // params
     float  ratio_ = 1.f;
     float  mix_   = 0.5f;
+    double searchFloorMs_ = 0.0;   // setSearchFloorMs(); 0 = the stock geometry
     static constexpr float kMixRampSeconds = 0.010f;
     SmoothedValue mixS_;
     double ha_    = 512.0;

@@ -129,14 +129,15 @@ public sealed class NativeCallbackGuardLintTests
         var engine = StripComments(File.ReadAllText(FindRepoFile(EngineCpp)));
         var abi = StripComments(File.ReadAllText(FindRepoFile(AbiCpp)));
 
-        // AudioEngine.cpp: start() (the belt-and-braces "did a device actually
-        // open" check, on the thread that just opened it), showAsioControlPanel
-        // (which needs the DEVICE, and is marshalled — see the next assertion)
-        // and channelNames (the device's own names, read inside a callSync).
+        // AudioEngine.cpp: start() and reopenDevice() (the belt-and-braces "did a
+        // device actually open" check, on the message thread that just opened
+        // it), showAsioControlPanel (which needs the DEVICE, and is marshalled —
+        // see the next assertion) and channelNames (the device's own names, read
+        // inside a callSync).
         var inEngine = Regex.Matches(engine, @"getCurrentAudioDevice\s*\(").Count;
-        Assert.True(inEngine == 3,
-            $"{EngineCpp} reads the raw device pointer at {inEngine} sites; three are sanctioned "
-            + "(start()'s open check, showAsioControlPanel and channelNames). Every other reader takes "
+        Assert.True(inEngine == 4,
+            $"{EngineCpp} reads the raw device pointer at {inEngine} sites; four are sanctioned "
+            + "(start()'s and reopenDevice()'s open checks, showAsioControlPanel and channelNames). Every other reader takes "
             + "deviceSnapshot(), because setAudioDeviceSetup DELETES what this returns.");
         var names = StripComments(DefinitionBodyOf(File.ReadAllText(FindRepoFile(AbiCpp)), "dca_engine_get_channel_names"));
         Assert.Contains("callSync", names, StringComparison.Ordinal);

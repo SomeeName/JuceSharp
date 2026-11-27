@@ -22,6 +22,7 @@
 #include "dsp/Retirement.h"
 #include "dsp/cores/dcdsp_acousticsim.h"
 #include "dsp/cores/dcdsp_detune.h"
+#include "dsp/cores/dcdsp_diatonicharm.h"
 #include "dsp/cores/dcdsp_droptune.h"
 #include "dsp/cores/dcdsp_glitch.h"
 #include "dsp/cores/dcdsp_harmonizer.h"
@@ -15646,9 +15647,158 @@ void scenarioSeatRoutingKeepsTheLevel()
     endScenario();
 }
 
+/// THE METRONOME AND THE CLAP HAVE THEIR OWN LEVELS (ABI v53, DotCharter #1064).
+/// A metronome level of 0 silences the ticks and leaves the clap; a clap level
+/// of 0 does the reverse; half the level gives half the peak. Setting a level is
+/// a relaxed atomic store, so this also runs under the allocation hook.
+void scenarioClickGroupGainsAreSeparate()
+{
+    beginScenario("RtClickGroupGainsAreSeparate");
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); endScenario(); return; }
+    auto& e = fx.engine();
+    fx.pumpWarm(4);
+    auto peakOf = [&](int type)
+    {
+        int64_t frames = 0, ticks = 0;
+        e.getRenderClock(frames, ticks);
+        e.scheduleClick(type, frames + 16);
+        float peak = 0.0f;
+        for (int i = 0; i < 48; ++i) { fx.pumpWarm(1); peak = std::max(peak, fx.lastOutputPeak()); }
+        return peak;
+    };
+    const float tickFull = peakOf(0);
+    const float clapFull = peakOf(2);
+    RT_CHECK(tickFull > 0.0f && clapFull > 0.0f, "setup: a click is not audible at the default levels (tick "
+             + std::to_string(tickFull) + ", clap " + std::to_string(clapFull) + ")");
+
+    e.setClickGroupGain(0, 0.0f);
+    const float tickMuted = peakOf(0);
+    const float downbeatMuted = peakOf(1);
+    const float clapWithMetronomeMuted = peakOf(2);
+    RT_CHECK(tickMuted == 0.0f && downbeatMuted == 0.0f,
+             "a metronome level of 0 did not silence the ticks (beat " + std::to_string(tickMuted)
+             + ", downbeat " + std::to_string(downbeatMuted) + ")");
+    RT_CHECK(clapWithMetronomeMuted > 0.0f, "a metronome level of 0 also silenced the clap");
+
+    e.setClickGroupGain(0, 1.0f);
+    e.setClickGroupGain(1, 0.0f);
+    RT_CHECK(peakOf(2) == 0.0f, "a clap level of 0 did not silence the clap");
+    RT_CHECK(peakOf(0) > 0.0f, "a clap level of 0 also silenced the metronome");
+
+    e.setClickGroupGain(1, 1.0f);
+    e.setClickGroupGain(0, 0.5f);
+    const float tickHalf = peakOf(0);
+    note("tick peak at level 1: " + std::to_string(tickFull) + ", at level 0.5: " + std::to_string(tickHalf));
+    RT_CHECK(std::abs(tickHalf - 0.5f * tickFull) <= 0.05f * tickFull,
+             "half the metronome level did not give half the peak");
+    e.setClickGroupGain(0, 1.0f);
+    endScenario();
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
+
+// DotCharter #1082: the diatonic harmonizer under the allocation sentinel
+// while a melody plays, so the tracker LOCKS onto new notes, both voices'
+// shifts glide, and the key, scale and both intervals are switched under it.
+// It also pins the one latency claim the pedal is built around: the module
+// reports zero, because the dry guitar is never delayed.
+void scenarioDiatonicHarmonizerFollowsNotesWithoutAllocating()
+{
+    beginScenario("RtDiatonicHarmonizerFollowsNotesWithoutAllocating");
+
+    constexpr int    kBlock  = 256;
+    constexpr int    kBlocks = 240;
+    constexpr double kRate   = 48000.0;
+
+    auto m = dcrig::createModule("diatonicharm");
+    if (m == nullptr) { fail("could not create 'diatonicharm'"); endScenario(); return; }
+    m->prepare(kRate, kBlock, 2);
+    m->setParam("mix", 1.0f);
+    m->setParam("interval2", 8.0f);   // a second voice, a 5th up
+    auto* core = static_cast<dcdsp::DiatonicHarmCore*>(m->coreForTest());
+    RT_CHECK(core != nullptr, "diatonicharm exposed no core for the test");
+    RT_CHECK(m->latencySamples() == 0,
+             "diatonicharm reported " + std::to_string(m->latencySamples())
+             + " samples of latency; its dry path is not delayed, so PDC must not wait for it");
+
+    // A melody of single notes, phase-continuous, 20 blocks (~107 ms) each.
+    const double kNotes[] = { 110.0, 146.83, 164.81, 196.0, 220.0, 261.63, 246.94, 329.63 };
+    double phase = 0.0;
+    int blockIndex = 0;
+    std::vector<float> l((size_t) kBlock, 0.0f), r((size_t) kBlock, 0.0f);
+    float* ptrs[2] = { l.data(), r.data() };
+    auto pump = [&]
+    {
+        const double hz = kNotes[(blockIndex / 20) % 8];
+        const double inc = 6.283185307179586 * hz / kRate;
+        for (int i = 0; i < kBlock; ++i)
+        {
+            const float s = (float) (0.30 * std::sin(phase) + 0.08 * std::sin(2.0 * phase));
+            phase += inc;
+            if (phase > 6.283185307179586) phase -= 6.283185307179586;
+            l[(size_t) i] = s; r[(size_t) i] = s;
+        }
+        ++blockIndex;
+        m->process(ptrs, 2, kBlock);
+    };
+
+    for (int i = 0; i < 100; ++i) pump();   // warm: rings primed, first lock done
+
+    int lockChanges = 0;
+    int lastNote = core != nullptr ? core->lockedNote() : 0;
+    bool shiftMoved = false;
+    const float firstShift = core != nullptr ? core->shiftSemitones(0) : 0.0f;
+    dcrt::reset();
+    dcrt::arm();
+    double energy = 0.0;
+    bool   finite = true;
+    {
+        dcrt::ScopedRtThread rt;
+        for (int b = 0; b < kBlocks; ++b)
+        {
+            if (b == 40)  m->setParam("key", 9.0f);         // C -> A
+            if (b == 70)  m->setParam("scale", 2.0f);       // -> harmonic minor
+            if (b == 100) m->setParam("interval", 9.0f);    // 3rd up -> octave up
+            if (b == 130) m->setParam("interval2", 0.0f);   // second voice off
+            if (b == 160) m->setParam("interval2", 1.0f);   // ...and back, an octave down
+            if (b == 190) m->setParam("level", 0.3f);
+            if (b == 210) m->setParam("mix", 0.5f);
+            pump();
+            for (int i = 0; i < kBlock; ++i)
+            {
+                energy += (double) l[(size_t) i] * l[(size_t) i];
+                finite = finite && std::isfinite(l[(size_t) i]) && std::isfinite(r[(size_t) i]);
+            }
+            if (core != nullptr)
+            {
+                if (core->lockedNote() != lastNote) { ++lockChanges; lastNote = core->lockedNote(); }
+                shiftMoved = shiftMoved || core->shiftSemitones(0) != firstShift;
+            }
+        }
+    }
+    dcrt::disarm();
+
+    reportHeap("diatonic harmonizer");
+    RT_CHECK(finite, "the diatonic harmonizer emitted a non-finite sample");
+    RT_CHECK(energy > 1.0e-6, "the diatonic harmonizer produced no output at all");
+    RT_CHECK(dcrt::allocCount() == 0,
+             "the diatonic harmonizer allocated " + std::to_string(dcrt::allocCount())
+             + " time(s) on the callback across note, key, scale and interval changes");
+    RT_CHECK(dcrt::freeCount() == 0,
+             "the diatonic harmonizer freed " + std::to_string(dcrt::freeCount())
+             + " time(s) on the callback");
+    // Not vacuous: the tracker followed the melody and the shift really moved.
+    RT_CHECK(lockChanges >= 6,
+             "the tracker locked onto " + std::to_string(lockChanges)
+             + " new notes in a 12-note stretch of melody; the retarget path was never exercised");
+    RT_CHECK(shiftMoved, "voice 1's shift never moved, so no glide ran under the sentinel");
+    RT_CHECK(core == nullptr || core->voiceRingsCoverGeometry(),
+             "a voice's shifter rings no longer cover its geometry");
+    endScenario();
+}
 
 int main(int argc, char** argv)
 {
@@ -15897,6 +16047,10 @@ int main(int argc, char** argv)
     run("RtChartGainRampsOnItsSeat",                           &scenarioChartGainRampsOnItsSeat);
     run("RtSeatRoutingMasks",                                  &scenarioSeatRoutingMasks);
     run("RtSeatRoutingKeepsTheLevel",                          &scenarioSeatRoutingKeepsTheLevel);
+    // DotCharter #1064 (ABI v53: click levels per group), appended last.
+    run("RtClickGroupGainsAreSeparate",                        &scenarioClickGroupGainsAreSeparate);
+    // DotCharter #1082 (the diatonic harmonizer pedal), appended last.
+    run("RtDiatonicHarmonizerFollowsNotesWithoutAllocating",   &scenarioDiatonicHarmonizerFollowsNotesWithoutAllocating);
 
     // --- meta: the run-list ORDER -----------------------------------------
     // Runs under `--only` as well, unlike the two meta-assertions below: it

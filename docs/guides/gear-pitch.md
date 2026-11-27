@@ -4,8 +4,9 @@ Modules in the `pitch` drawer added in the 2026-09 gear wave. Each section names
 module's type id, its params (id, range, default, unit) and what it is modelled on.
 See [The DSP Tone Rig](tone-rig.md) for how modules are hosted.
 
-All four are built from four shared blocks in
-`src/dsp/cores/dcdsp_detail_pitchgear.h`:
+The first four are built from four shared blocks in
+`src/dsp/cores/dcdsp_detail_pitchgear.h`; `diatonicharm` (last section) reuses
+the tracker and puts `dcdsp_harmonizer.h`'s WSOLA shifter behind it:
 
 * **`GrainShifter`** — a two-tap crossfaded delay-line pitch shifter. Reading a
   delay line whose delay ramps at `1 - ratio` shifts the pitch; the ramp is
@@ -16,7 +17,11 @@ All four are built from four shared blocks in
 * **`AutocorrTracker`** — a monophonic pitch tracker: normalised autocorrelation
   over a ×4-decimated copy (a 43 ms window at a 12 kHz working rate), then nine
   full-rate lags around the coarse answer plus a parabolic fit, which is what
-  gets it from ~40 cents of lag quantisation down to under half a cent.
+  gets it from ~40 cents of lag quantisation down to under half a cent. Its
+  octave guard tries submultiples of the winning lag down to 1/4, or down to
+  1/8 when a caller raises the lowest note (`diatonicharm`): the coarse pass
+  runs on whole lags, so the multiple that lands nearest a whole number can win
+  (F4 tracked as its 5th subharmonic, C#2, before the wider guard).
 * **`LpcFormant`** — a 12th-order LPC whiten / re-dress pair, so a shifted note
   keeps its body resonances instead of moving them (`pitchcorrect`'s Formant
   switch). Time domain, never a phase vocoder — that is banned on the live input
@@ -209,3 +214,57 @@ generated, not delayed.
 
 **Cost:** **67 ns/sample/channel** at 48 kHz stereo (202 ns under the RT gate's
 instrumented build, about 2 % of one core).
+
+## `diatonicharm` — Diatonic Harmonizer
+
+| id | range | default | unit | what it does |
+|---|---|---|---|---|
+| `key` | C … B | C | — | The key, set by hand. Never detected from the song, so it adds no detection delay and never guesses wrong. |
+| `scale` | Major / Natural Minor / Harmonic Minor / Pentatonic / Blues / Chromatic | Major | — | The scale the harmony stays in. |
+| `interval` | Octave Down … 3rd Down, 3rd Up … Octave Up | 3rd Up | — | Voice 1, counted in scale steps: a 3rd is two steps, so it is 3 or 4 semitones depending on the note. |
+| `interval2` | Off, then the same list | Off | — | An optional second voice with its own interval. |
+| `level` | 0 … 1 | 1 | — | Voice 1 level. |
+| `level2` | 0 … 1 | 0.8 | — | Voice 2 level. |
+| `mix` | 0 … 1 | 0.5 | — | Dry against the harmony voices. |
+
+**Modelled on** the "intelligent" harmony pedals (Boss HR-2, the harmony modes
+of an Eventide or a TC Harmony box): the twin-guitar lead sound. The core is
+`cores/dcdsp_diatonicharm.h`.
+
+**How the interval is chosen.** The tracker's answer is rounded to a note; two
+analyses in a row (10 ms apart) must agree before the interval follows it, so
+the blur between two notes is never harmonised. In major, natural and harmonic
+minor the step is counted exactly (C major, a 3rd up: C→E +4, D→F +3). A note
+outside the scale takes the shift of the scale note just below it (C# in C major
+moves like C, +4). Chromatic uses the major/perfect sizes (3rd 4, 4th 5, 5th 7,
+6th 9); pentatonic and blues take the scale note nearest to the step's average
+size. That nearest note is not always a real third: in Blues, "3rd Up" can land
+only 2 semitones up, because the blues scale has no note at +3 or +4 from some
+degrees. An octave is always 12 semitones. The shift then GLIDES over 15 ms to the
+new value; the shifter's ratio is re-derived every sample, so nothing steps.
+Until the tracker locks onto a new note the voice keeps the last interval; before
+the very first note it is silent.
+
+**Latency.** The dry guitar is not delayed at all, and the node reports
+`latencySamples() == 0`, so PDC never holds back the rest of the rig for it.
+Only the added voice is late: the shifter is the harmonizer's low-latency 12 ms
+window with its splice search widened to ±7.1 ms (half a drop-D period;
+`HarmonizerCore::setSearchFloorMs`), a 19.1 ms pipeline at 48 kHz. Measured in
+`tests/dsp/diatonic_harmonizer_test.cpp`: the voice starts **17.7 ms** after a
+note on a held interval, and **18.7 ms** after the very first note. The tracker
+listens to a shorter window than `pitchcorrect`'s (31 ms, down to 70 Hz, instead
+of 43 ms down to 50 Hz), so a new note's interval is in force about 20 ms after
+the note changes. Without the widened search the 12 ms window's ±1.5 ms could
+not find a period-aligned splice under ~300 Hz and handed a D3 back unshifted.
+
+**Honest limits.** Single notes only: a chord has no one period, the tracker is
+not confident, and the voice keeps its last interval. That is true of the
+hardware units too. The lowest tracked note is 70 Hz (drop D); a 7-string or a
+bass below that is not followed.
+
+**Evidence.** `tests/dsp/diatonic_harmonizer_test.cpp` (ctest
+`diatonic_harmonizer`): every degree of C major and A minor as the table and as
+audio, harmonic minor, out-of-key notes, hold then glide, the dry path's zero
+delay, the measured voice delay, every knob at both ends. RT scenario
+`RtDiatonicHarmonizerFollowsNotesWithoutAllocating`. Through the shipping row:
+`GearPitchTests.DiatonicHarm_*`.

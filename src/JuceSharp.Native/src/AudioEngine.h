@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -612,6 +613,7 @@ public:
     using LogSink = void (*)(int level, const char* message);
     static void setLogSink(LogSink sink) noexcept;
     static void engineLog(int level, const juce::String& message) noexcept;
+    static constexpr int kLogInfo  = 2;
     static constexpr int kLogWarn  = 3;
     static constexpr int kLogError = 4;
 
@@ -747,6 +749,29 @@ public:
     /// from the JUCE message thread (the C ABI dispatches via JuceHost).
     juce::String setMirrorDevice(const juce::String& deviceName);
 
+    // --- Reopen in place (ABI v52, DotCharter #1055) -----------------------
+    /// Close the current device, rescan the current driver type and open the
+    /// same setup again (device names, channel masks, rate, buffer), keeping
+    /// every source, plugin, stem and bus/seat setting. This is what a replug
+    /// needs: setAudioDeviceSetup alone does nothing while JUCE still holds the
+    /// dead device object, because the setup looks unchanged. The new device may
+    /// run at a different rate; audioDeviceAboutToStart re-prepares the bus for
+    /// it the same way a reconfigure does. The streaming mirror is reopened too.
+    /// It opens the setup the app last asked for (see rememberRequestedSetup),
+    /// never JUCE's current one: after a WASAPI unplug JUCE has already moved to
+    /// the default device. On failure the device stays closed, so the next call
+    /// tries the same setup again. When a device opens but it is not the one
+    /// asked for, it is closed again, *outWrongDevice is set and an error comes
+    /// back. Returns "" on success.
+    /// Message thread only; the caller holds the DeviceLifecycleLock.
+    juce::String reopenDevice(bool* outWrongDevice = nullptr);
+
+    /// Remember the device setup that is open now as the one the app asked for,
+    /// so reopenDevice can go back to it. Called after every successful start,
+    /// reconfigure and driver-type change, never from JUCE's own fallback.
+    /// Message thread only.
+    void rememberRequestedSetup();
+
     // --- Click bus (metronome + clap) -------------------------------------
     /// Trigger a synthesised click on the audio thread. Type: 0 = beat tick,
     /// 1 = measure tick (higher pitch), 2 = clap (noise burst). Safe to call
@@ -793,6 +818,21 @@ public:
 
     /// Master gain applied to all click voices. 1.0 = unity. Default 1.0.
     void setClickGain(float g) noexcept { clickGain_.store(g, std::memory_order_relaxed); }
+
+    /// ABI v53. Level of one click group, on top of the master click gain:
+    /// group 0 = metronome (beat + downbeat ticks), group 1 = clap. 1.0 = the
+    /// built-in level, 0.0 = silent. Lock-free (a relaxed atomic the audio
+    /// thread reads once per voice per block), so any thread may call it while
+    /// audio runs. The caller validates the group and the value.
+    void setClickGroupGain(int group, float g) noexcept
+    {
+        clickGroupGain_[(size_t) group].store(g, std::memory_order_relaxed);
+    }
+    float getClickGroupGain(int group) const noexcept
+    {
+        return clickGroupGain_[(size_t) group].load(std::memory_order_relaxed);
+    }
+    static constexpr int kClickGroups = 2;
 
     // --- Offline waveform peak generation ---------------------------------
     /// Decode `file` and emit one peak amplitude (0..1) per `blockMs` window
@@ -3171,6 +3211,11 @@ private:
     /// Re-open the remembered mirror after a successful start(). Never fails
     /// the start: a mirror device that has gone away is logged and skipped.
     void restoreMirrorAfterStart();
+    // The last setup the app asked for and got (start, reconfigure, driver-type
+    // change), with its driver type. reopenDevice opens this one: JUCE's own
+    // setup can name a fallback device after an unplug. Message thread only.
+    std::optional<juce::AudioDeviceManager::AudioDeviceSetup> requestedSetup_;
+    juce::String requestedTypeName_;
 
     // --- Click bus -------------------------------------------------------
     // Lock-free trigger of synthesised clicks (metronome tick / measure tick
@@ -3194,6 +3239,8 @@ private:
     juce::AbstractFifo                   clickFifo_{ 64 };
     std::array<int, 64>                  clickQueue_{};
     std::atomic<float>                   clickGain_{ 1.0f };
+    // Per-group levels (ABI v53): [0] metronome ticks, [1] clap.
+    std::array<std::atomic<float>, kClickGroups> clickGroupGain_{ 1.0f, 1.0f };
 
     // --- Scheduled clicks (ABI v26) --------------------------------------
     // {type, absolute render frame, clear generation} pushed by any control

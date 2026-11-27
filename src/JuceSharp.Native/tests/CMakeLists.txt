@@ -134,6 +134,18 @@ if(MSVC)
 endif()
 add_test(NAME tone_fidelity_cores COMMAND juce_sharp_tone_fidelity_cores)
 set_tests_properties(tone_fidelity_cores PROPERTIES TIMEOUT 300)
+
+# Diatonic harmonizer (DotCharter #1082): the interval table, the shift as
+# audio on every degree of a major and a minor key, hold-then-glide between
+# notes, the dry path's zero delay and the added voice's measured delay.
+add_executable(juce_sharp_diatonic_harmonizer dsp/diatonic_harmonizer_test.cpp)
+target_include_directories(juce_sharp_diatonic_harmonizer PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(juce_sharp_diatonic_harmonizer PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(juce_sharp_diatonic_harmonizer PRIVATE /O2)
+endif()
+add_test(NAME diatonic_harmonizer COMMAND juce_sharp_diatonic_harmonizer)
+set_tests_properties(diatonic_harmonizer PROPERTIES TIMEOUT 120)
 # Chart source (ABI v38): the scheduler's clock mapping, the note table and the
 # placeholder voice. Deterministic, no device, no JUCE.
 add_executable(juce_sharp_chart_scheduler synth/chart_scheduler_test.cpp ${JUCESHARP_SYNTH_SOURCES})

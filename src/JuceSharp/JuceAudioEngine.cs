@@ -475,6 +475,45 @@ public sealed partial class JuceAudioEngine : IDisposable
     }
 
     /// <summary>
+    /// Reopens the device in place (ABI v52), for when the interface was
+    /// unplugged and plugged back in. The device is closed, the driver rescans
+    /// (an ASIO driver is loaded again) and the setup the app last asked for
+    /// opens again: device, channels, rate and buffer. That is the last
+    /// successful start, reconfigure or driver change, not whatever device the
+    /// driver fell back to after the unplug. Sources, stems, plug-ins and every bus and seat
+    /// setting stay, so this is far quicker than a new engine.
+    /// <para>
+    /// The device can come back at a different rate when the old one is no longer
+    /// offered; read <see cref="SampleRate"/> afterwards. The streaming mirror is
+    /// reopened too. Returns <see cref="JuceDeviceReopenResult.NotOpened" />, with
+    /// the reason on the log callback, when the device cannot be opened yet, when
+    /// an offline render holds the device, or when the engine is not running; a
+    /// later call tries the same setup again. Returns
+    /// <see cref="JuceDeviceReopenResult.OtherDeviceOpened" /> when the driver
+    /// opened a different device: it is closed again and the engine should be
+    /// replaced. Disposing the engine is always a safe fallback.
+    /// </para>
+    /// <para>
+    /// <see cref="JuceDeviceReopenResult.Reopened" /> means the device opened,
+    /// not that it calls back: a driver can open an interface that is still
+    /// missing. Check that the render clock moves before calling it a recovery.
+    /// </para>
+    /// </summary>
+    public JuceDeviceReopenResult ReopenDevice()
+    {
+        var h = Acquire();
+        try { return ToReopenResult(NativeMethods.EngineReopenDevice(h)); }
+        finally { Release(); }
+    }
+
+    internal static JuceDeviceReopenResult ToReopenResult(NativeMethods.DcaStatus status) => status switch
+    {
+        NativeMethods.DcaStatus.Ok => JuceDeviceReopenResult.Reopened,
+        NativeMethods.DcaStatus.NotFound => JuceDeviceReopenResult.OtherDeviceOpened,
+        _ => JuceDeviceReopenResult.NotOpened,
+    };
+
+    /// <summary>
     /// In-place host swap (ABI v12). Switch the audio host to
     /// <paramref name="typeName"/> (e.g. <c>"ASIO"</c>,
     /// <c>"Windows Audio (Exclusive Mode)"</c>) and reopen with the supplied
@@ -1077,6 +1116,36 @@ public sealed partial class JuceAudioEngine : IDisposable
         var h = TryAcquire();
         if (h == nint.Zero) return;
         try { WarnIfFailed(NativeMethods.EnginePlayClick(h, clickType), "engine_play_click"); }
+        finally { Release(); }
+    }
+
+    /// <summary>The highest level <see cref="SetClickGain"/> accepts (four
+    /// times the built-in level).</summary>
+    public const float MaxClickGain = 4f;
+
+    /// <summary>ABI v53. Sets the level of one click group, on top of the
+    /// built-in click level: 1 = the built-in level (the engine-start value),
+    /// 0 = silent, at most <see cref="MaxClickGain"/>. Lock-free, safe from any
+    /// thread while audio runs; applies from the next audio block. The level
+    /// lives in this engine: a new engine starts at 1 again, while an in-place
+    /// reconfigure or reopen keeps it. Returns false for a level out of range
+    /// (or not a number), an unknown group, or a disposed engine.</summary>
+    public bool SetClickGain(JuceClickGroup group, float gain)
+    {
+        if (!(gain >= 0f && gain <= MaxClickGain)) return false;
+        var h = TryAcquire();
+        if (h == nint.Zero) return false;
+        try { return NativeMethods.EngineSetClickGain(h, (int)group, gain) == NativeMethods.DcaStatus.Ok; }
+        finally { Release(); }
+    }
+
+    /// <summary>ABI v53. Reads one click group's level back; -1 for an unknown
+    /// group or a disposed engine.</summary>
+    public float GetClickGain(JuceClickGroup group)
+    {
+        var h = TryAcquire();
+        if (h == nint.Zero) return -1f;
+        try { return NativeMethods.EngineGetClickGain(h, (int)group, out var gain) == NativeMethods.DcaStatus.Ok ? gain : -1f; }
         finally { Release(); }
     }
 

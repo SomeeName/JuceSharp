@@ -430,6 +430,7 @@ juce::String AudioEngine::start(const dca_engine_config& cfg)
     // where prepareMasterBus establishes deviceSr_ — so the mirror restore
     // below already sees the new device's rate.
     deviceManager_.addAudioCallback(&callback_);
+    rememberRequestedSetup();
 
     // A rebuild (stop() + start()) must not silently drop the streaming
     // mirror. Everything else the master bus owns is replayed by
@@ -1281,6 +1282,94 @@ void AudioEngine::restoreMirrorAfterStart()
     }
 }
 
+void AudioEngine::rememberRequestedSetup()
+{
+    juce::AudioDeviceManager::AudioDeviceSetup setup;
+    deviceManager_.getAudioDeviceSetup(setup);
+    if (setup.outputDeviceName.isEmpty() && setup.inputDeviceName.isEmpty())
+        return;
+    requestedSetup_     = setup;
+    requestedTypeName_  = deviceManager_.getCurrentAudioDeviceType();
+}
+
+juce::String AudioEngine::reopenDevice(bool* outWrongDevice)
+{
+    // stop() removed the audio callback and detached every source for good, so
+    // there is nothing to reopen onto. A never-started engine has no setup.
+    if (! started_.load())
+        return "reopen refused: the engine is not running (never started, or stopped).";
+
+    auto& dm = deviceManager_;
+    auto* type = dm.getCurrentDeviceTypeObject();
+    if (type == nullptr)
+        return "reopen refused: no audio driver type is selected.";
+
+    // Reopen what the APP last asked for, never JUCE's current setup. When a
+    // WASAPI device is unplugged JUCE closes it and opens the default device
+    // instead, so its current setup may name the speakers by now.
+    if (! requestedSetup_.has_value())
+        return "reopen refused: no device has been opened on this engine yet.";
+    if (type->getTypeName() != requestedTypeName_)
+        return "reopen refused: the driver type is now '" + type->getTypeName()
+             + "', not '" + requestedTypeName_ + "' as last asked for.";
+    const auto setup = *requestedSetup_;
+
+    // Close first. While JUCE still holds the dead device object,
+    // setAudioDeviceSetup sees an unchanged setup and returns without doing
+    // anything, which is why dca_engine_reconfigure cannot recover a replug.
+    // The audio callback stays registered with the manager, so the new device
+    // calls audioDeviceAboutToStart on it (re-preparing the bus, the limiter
+    // and every attached plugin for the new rate and block size).
+    dm.closeAudioDevice();
+
+    // Rescan so the driver type sees the device that came back. For ASIO this
+    // also means createDevice below loads the driver again from scratch.
+    try { type->scanForDevices(); } catch (...) {}
+
+    juce::String err;
+    try { err = dm.setAudioDeviceSetup(setup, true); }
+    catch (const std::exception& ex) { err = juce::String("reopen threw: ") + ex.what(); }
+    catch (...)                      { err = "reopen threw an unknown exception"; }
+
+    if (err.isEmpty() && dm.getCurrentAudioDevice() == nullptr)
+        err = "reopen left no audio device open.";
+    if (err.isNotEmpty())
+    {
+        // Leave the device closed rather than half open; the remembered setup
+        // stays for the next try.
+        dm.closeAudioDevice();
+        return err;
+    }
+
+    // Check what actually opened. Landing on another device is not a
+    // recovery: close it and say so, and the caller replaces the engine.
+    juce::AudioDeviceManager::AudioDeviceSetup opened;
+    dm.getAudioDeviceSetup(opened);
+    if (opened.outputDeviceName != setup.outputDeviceName
+     || opened.inputDeviceName  != setup.inputDeviceName)
+    {
+        dm.closeAudioDevice();
+        if (outWrongDevice != nullptr) *outWrongDevice = true;
+        return "reopen opened output='" + opened.outputDeviceName + "' input='" + opened.inputDeviceName
+             + "' instead of output='" + setup.outputDeviceName + "' input='" + setup.inputDeviceName + "'.";
+    }
+
+    // The mirror often sits on the same interface (a second output pair), so it
+    // went away with it. Close and reopen it at the new engine rate. A mirror
+    // that cannot come back is logged and never fails the reopen.
+    if (requestedMirrorDevice_.isNotEmpty())
+    {
+        mirror_.close();
+        restoreMirrorAfterStart();
+    }
+
+    const auto snap = deviceSnapshot();
+    engineLog(kLogInfo, juce::String("[reopen] device reopened in place at ")
+                        + juce::String(snap.sampleRate) + " Hz, "
+                        + juce::String(snap.blockFrames) + " frames");
+    return {};
+}
+
 void AudioEngine::resetXrunStats() noexcept
 {
     lateCallbacks_    .store(0, std::memory_order_relaxed);
@@ -1539,8 +1628,9 @@ void AudioEngine::mixClickBus(float* const* out, int numChannels, int numSamples
     }
 
     // --- 4. Render the sounding voices.
-    const float master  = clickGain_.load(std::memory_order_relaxed);
-    const bool  audible = master > 0.0f;
+    const float master       = clickGain_.load(std::memory_order_relaxed);
+    const float metronomeGain = master * clickGroupGain_[0].load(std::memory_order_relaxed);
+    const float clapGain      = master * clickGroupGain_[1].load(std::memory_order_relaxed);
 
     for (auto& voice : clickVoices_)
     {
@@ -1553,10 +1643,12 @@ void AudioEngine::mixClickBus(float* const* out, int numChannels, int numSamples
 
         const int samplesLeft = voice.total - voice.played;
         const int n = juce::jmin(numSamples - off, samplesLeft);
+        // Type 2 is the clap; 0 and 1 are the metronome ticks.
+        const float groupGain = (voice.type == 2) ? clapGain : metronomeGain;
 
-        if (!audible)
+        if (!(groupGain > 0.0f))
         {
-            // Click bus muted. Still age the voice, otherwise every slot stays
+            // This click's group (or the whole bus) is muted. Still age the voice, otherwise every slot stays
             // occupied forever and the bus never sounds again once unmuted.
             voice.played += n;
             if (voice.played >= voice.total) voice.type = -1;
@@ -1586,7 +1678,7 @@ void AudioEngine::mixClickBus(float* const* out, int numChannels, int numSamples
                     voice.phase -= juce::MathConstants<float>::twoPi;
                 s = std::sin(voice.phase);
             }
-            const float sample = s * env * baseGain * master;
+            const float sample = s * env * baseGain * groupGain;
             for (int ch = 0; ch < numChannels; ++ch)
             {
                 if (out[ch] != nullptr) out[ch][off + i] += sample;

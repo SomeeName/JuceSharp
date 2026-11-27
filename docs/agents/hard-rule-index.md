@@ -47,6 +47,16 @@ One entry per invariant / ABI wave. Read the entry for the area you touch; each 
   renders a two-wide bus into preallocated buffers and writes `(L + R) / 2`.
   `AbiV49Tests`, `RtMonoOutputFoldsLAndRWithoutAllocating`. → `native-engine-abi.md`
 
+- **ABI v53: click levels per group:** `dca_engine_set_click_gain` sets the
+  metronome (types 0, 1) or clap (type 2) level, lock-free; a new engine starts
+  at 1.0, so the host replays it. `AbiV53Tests`, `RtClickGroupGainsAreSeparate`.
+  → `native-engine-abi.md`
+
+- **ABI v52: reopen in place:** `dca_engine_reopen_device` closes, rescans and
+  reopens the saved setup on the same engine (sources, plug-ins, seats stay); a
+  failed open leaves the device closed with the setup remembered; an offline
+  render makes it fail at once. `AbiV52Tests`. → `native-engine-abi.md`
+
 - **ABI v51: seat routing masks:** a chart source and the in-process instrument
   enter the seats their mask names, rendered once per block before the seat loop
   and summed into each named seat; mask 0 = v50 routing; a rebuild forgets both

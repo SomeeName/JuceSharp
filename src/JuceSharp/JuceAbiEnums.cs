@@ -60,6 +60,17 @@ public enum JuceEqRoute
     Both  = 2,
 }
 
+/// <summary>Which clicks <c>dca_engine_set_click_gain</c> (ABI v53) sets the
+/// level of.</summary>
+public enum JuceClickGroup
+{
+    /// <summary>The metronome: both <see cref="JuceClickType.Beat"/> and
+    /// <see cref="JuceClickType.Downbeat"/>.</summary>
+    Metronome = 0,
+    /// <summary>The <see cref="JuceClickType.Clap"/>.</summary>
+    Clap      = 1,
+}
+
 /// <summary>Which synthesised click <c>dca_engine_play_click</c> /
 /// <c>dca_engine_schedule_click</c> sounds.</summary>
 public enum JuceClickType

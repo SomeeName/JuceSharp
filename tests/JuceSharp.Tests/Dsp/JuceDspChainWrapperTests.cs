@@ -70,7 +70,7 @@ public sealed class JuceDspChainWrapperTests : IDisposable
         // vanished module on the full build.
         Assert.Equal(NativeMethods.DspModuleTypeCount(), modules.Count);
         var hasNamAmp = JuceDspModuleCatalog.Find("namamp") is not null;
-        var floor = 100 + (hasNamAmp ? 1 : 0);   // 101 since `rsamp` (DotCharter #88)
+        var floor = 101 + (hasNamAmp ? 1 : 0);   // 101 since `rsamp` (DotCharter #88), 102 since `diatonicharm` (#1082)
         Assert.True(modules.Count >= floor,
             $"catalogue has {modules.Count} module types, expected at least {floor} "
             + $"(namamp {(hasNamAmp ? "present" : "absent — DOTCHARTER_DSP_NEURAL=OFF")})");
