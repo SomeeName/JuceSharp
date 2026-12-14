@@ -56,7 +56,8 @@ For a device that may be offline or absent, prefer
 
 | Member | Description |
 | --- | --- |
-| `nint NativeHandle` | Raw engine handle, or `nint.Zero` once disposed. |
+| `long InstanceId` | Unique per engine object in the process, never 0, never reused. Tells "the same engine" from "a new engine". |
+| `bool IsAlive` | `false` once `Dispose()` has started. The raw native handle is internal. |
 | `void Start()` | Open the device and start streaming. |
 | `void Stop()` | Stop the device. **Does not** make a later `Start()` resume playback — sources are detached from the mixer for good. |
 | `void Dispose()` | Claim the handle, stop, dispose every child, destroy the engine. `IDisposable` only. |

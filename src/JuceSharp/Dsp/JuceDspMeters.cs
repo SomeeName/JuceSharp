@@ -16,32 +16,21 @@ namespace JuceSharp.Dsp;
 public readonly record struct JuceDspNodeMeter(float InputPeak, float InputRms, float OutputPeak, float OutputRms);
 
 /// <summary>
-///     RAW-HANDLE façade over the ABI v30 per-node meters, kept for callers that
-///     already bind the rig against <see cref="JuceAudioEngine.NativeHandle" />.
-///     <para>
-///         <b>Prefer <see cref="JuceAudioEngine.GetDspChain" />:</b>
-///         <see cref="JuceDspChain.MeteringEnabled" />,
-///         <see cref="JuceDspChain.TryReadMeters(Span{JuceDspNodeMeter}, out int)" /> and
-///         <see cref="JuceDspNode.Meter" /> do the same thing with the engine
-///         handle PINNED for the duration of each call, so a poll racing an engine
-///         dispose is a caught <see cref="ObjectDisposedException" /> instead of a
-///         read through freed native memory. Nothing on this type can offer that:
-///         it is handed a bare <c>nint</c>, and the caller has to guarantee the
-///         engine outlives every call itself.
-///     </para>
-///     <para>
-///         Not <c>[Obsolete]</c> only because DotCharter still calls it and builds
-///         with warnings as errors; it is superseded, and the P/Invokes it used to
-///         declare privately now live in <c>NativeMethods</c> with every other one
-///         (they were invisible to the marshalling and callback lints while they
-///         sat here).
-///     </para>
+///     RAW-HANDLE meter calls (ABI v30 per-node meters), INTERNAL: each one is
+///     handed a bare, unpinned <c>nint</c>, so nothing here can stop a call racing
+///     an engine dispose into freed native memory. Code outside this assembly
+///     uses the pinned instance members on <see cref="JuceDspChain" /> instead:
+///     <see cref="JuceDspChain.MeteringEnabled" />,
+///     <see cref="JuceDspChain.TryReadMeter(int, out JuceDspNodeMeter)" />,
+///     <see cref="JuceDspChain.TryReadMeters(Span{JuceDspNodeMeter}, out int)" /> and
+///     <see cref="JuceDspNode.Meter" />, each of which takes the engine handle
+///     through its <c>NativeHandleOwner</c> for the length of the call.
 /// </summary>
-public static class JuceDspMeters
+internal static class JuceDspMeters
 {
     /// <summary>Switch metering on or off for one seat's chain. Off also ZEROES
     /// the meters, so a UI that stops polling leaves no frozen picture.</summary>
-    public static bool SetEnabled(nint engine, int player, bool enabled)
+    internal static bool SetEnabled(nint engine, int player, bool enabled)
         => engine != 0
            && player is >= 0 and < NativeMethods.MaxPlayers
            && NativeMethods.EngineDspSetMeteringForPlayer(engine, player, enabled ? 1 : 0)
@@ -49,13 +38,13 @@ public static class JuceDspMeters
 
     /// <summary>Whether metering is on for that seat — which is how a caller
     /// tells "everything is silent" from "nobody switched the meters on".</summary>
-    public static bool IsEnabled(nint engine, int player)
+    internal static bool IsEnabled(nint engine, int player)
         => engine != 0
            && player is >= 0 and < NativeMethods.MaxPlayers
            && NativeMethods.EngineDspGetMetering(engine, player) != 0;
 
     /// <summary>Levels for ONE node, by engine-global node id.</summary>
-    public static bool TryRead(nint engine, int nodeId, out JuceDspNodeMeter meter)
+    internal static bool TryRead(nint engine, int nodeId, out JuceDspNodeMeter meter)
     {
         meter = default;
         if (engine == 0) return false;
@@ -78,7 +67,7 @@ public static class JuceDspMeters
     ///     give; use <see cref="JuceDspChain" /> where the engine's lifetime is
     ///     tracked.
     /// </remarks>
-    public static int Read(nint engine, int player, float[] values)
+    internal static int Read(nint engine, int player, float[] values)
     {
         ArgumentNullException.ThrowIfNull(values);
         if (engine == 0 || player < 0 || player >= NativeMethods.MaxPlayers) return 0;

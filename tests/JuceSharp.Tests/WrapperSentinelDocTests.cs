@@ -29,7 +29,7 @@ public sealed class WrapperSentinelDocTests
     [Theory]
     [InlineData("src/JuceSharp/Dsp/JuceDspChain.cs", "public int NodeCount")]
     [InlineData("src/JuceSharp/Dsp/JuceDspChain.cs", "public int[] NodeIds()")]
-    [InlineData("src/JuceSharp/Dsp/JuceDspMeters.cs", "public static int Read(")]
+    [InlineData("src/JuceSharp/Dsp/JuceDspMeters.cs", "internal static int Read(")]
     public void AMethodThatClampsTheSentinel_DocumentsIt(string file, string signature)
     {
         var src = File.ReadAllText(FindRepoFile(file));

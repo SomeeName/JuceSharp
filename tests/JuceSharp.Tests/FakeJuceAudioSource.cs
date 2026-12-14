@@ -30,6 +30,8 @@ public sealed class FakeJuceAudioSource : IJuceAudioSource
 
     public TimeSpan AudiblePosition => Position;
 
+    public int StretcherLatencySamples { get; set; }
+
     public TimeSpan Length { get; set; } = TimeSpan.FromMinutes(3);
 
     public float Volume { get; set; } = 1f;

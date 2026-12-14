@@ -106,6 +106,7 @@ public sealed class JuceMidiOutput : IDisposable, INativeChild, IJuceMidiOutput
     /// output ports.</returns>
     public static IReadOnlyList<string> Enumerate()
     {
+        NativeAbi.EnsureVerified();
         JuceAudioEngine.Check(NativeMethods.MidiOutputEnumerate(null, 0, out var size, out var count),
             "midi_output_enumerate_size");
         if (count <= 0 || size <= 0) return Array.Empty<string>();

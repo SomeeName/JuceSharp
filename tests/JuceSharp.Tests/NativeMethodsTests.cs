@@ -195,6 +195,8 @@ public sealed class NativeMethodsTests
     // v53: separate levels for the metronome and the clap
     [InlineData(nameof(NativeMethods.EngineSetClickGain), "dca_engine_set_click_gain")]
     [InlineData(nameof(NativeMethods.EngineGetClickGain), "dca_engine_get_click_gain")]
+    // v54: the time stretcher's own latency
+    [InlineData(nameof(NativeMethods.SourceGetStretcherLatencySamples), "dca_source_get_stretcher_latency_samples")]
     public void EveryEngineWaveAndV35Export_HasABindingNamedAfterIt(string member, string entryPoint)
     {
         var m = typeof(NativeMethods).GetMethod(member, BindingFlags.NonPublic | BindingFlags.Static);

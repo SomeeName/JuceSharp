@@ -76,7 +76,9 @@ public sealed class AbiV42Tests
     public void TheEngineFormatManager_RegistersTheWemFormat()
     {
         var src = File.ReadAllText(AbiV37Tests.FindRepoFile("src/JuceSharp.Native/src/AudioEngine.cpp"));
-        Assert.Contains("formatManager_.registerFormat(new dcwem::WemAudioFormat(), false);", src, StringComparison.Ordinal);
+        Assert.Contains("dcformats::registerEngineFormats(formatManager_);", src, StringComparison.Ordinal);
+        var formats = File.ReadAllText(AbiV37Tests.FindRepoFile("src/JuceSharp.Native/src/EngineAudioFormats.h"));
+        Assert.Contains("if (wem) fm.registerFormat(new dcwem::WemAudioFormat(), false);", formats, StringComparison.Ordinal);
         var cmake = File.ReadAllText(AbiV37Tests.FindRepoFile("src/JuceSharp.Native/CMakeLists.txt"));
         Assert.Contains("src/wem/WemVorbisDecoder.cpp", cmake, StringComparison.Ordinal);
         Assert.Contains("src/wem/WemAudioFormat.cpp", cmake, StringComparison.Ordinal);

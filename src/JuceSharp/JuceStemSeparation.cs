@@ -60,7 +60,18 @@ public static class JuceStemSeparation
     }
 
     /// <summary>True if the native DLL was built with the demucs.cpp backend.</summary>
-    public static bool IsSupported => _supported.Value;
+    /// <exception cref="JuceAbiMismatchException">The DLL loads but was built for a different ABI.</exception>
+    public static bool IsSupported
+    {
+        get
+        {
+            // A missing DLL or export is still a plain "no"; a DLL that loads but
+            // speaks a different ABI is an error, not a capability answer.
+            if (!_supported.Value) return false;
+            NativeAbi.EnsureVerified();
+            return true;
+        }
+    }
 
     /// <summary>Human-readable description of the active backend.</summary>
     public static string DescribeBackend()
@@ -175,6 +186,7 @@ public static class JuceStemSeparation
         ArgumentException.ThrowIfNullOrWhiteSpace(inputAudioPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputDirectory);
         ArgumentException.ThrowIfNullOrWhiteSpace(modelPath);
+        NativeAbi.EnsureVerified();
         if (!IsSupported)
             throw new NotSupportedException("Native stem separation is not available in this build.");
 

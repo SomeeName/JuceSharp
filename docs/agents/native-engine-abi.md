@@ -109,6 +109,50 @@ bounded and lossless; sustained back-pressure surfaces as `room == 0`, and the
 drop is accounted on the PRODUCER side (`dca_engine_get_midi_timing_stats`'
 `dropped`), which is where a diagnostician should look.
 
+## ABI v54 — the time stretcher's own latency (DotCharter #1239)
+
+- `dca_source_get_stretcher_latency_samples(source, out_samples)` reports how
+  long after the audible position the song actually leaves Rubber Band, in
+  output samples at the device rate, counted at the tempo the stretcher ran at
+  in that block (× tempo / rate = song seconds). The audible position only takes
+  off the stretcher's ready output (`available()`), not the input Rubber Band
+  holds in its input buffer and analysis window. Before this, the playhead ran
+  ahead of the sound by about 60 ms of song at 0.5x and 100 ms at 1.5x.
+- Counted, not estimated (`RubberBandAudioSource`): since the padded start each
+  pushed block is queued with the tempo it was pushed at, and each kept output
+  sample consumes that tempo's worth of input from the oldest block (a fixed
+  256-entry ring, no allocation). The latency is queued input / tempo minus
+  `available()`. A ratio change re-tags the newest `getPreferredStartPad()`
+  input (not analysed yet) with the new tempo; without that the cumulative count
+  stayed ~40 ms of song off after every speed change. A formula from
+  `getPreferredStartPad()` and `getStartDelay()` was close on R3 (1-3 ms) but
+  missed R2's input buffering by ~40 ms.
+- 0 on the unity pass-through path, before audio was pulled and with no
+  stretcher. A grouped stem reports the stem-group stretcher's value, mirrored
+  into the engine (`stemGroupLatencyRt`) like its read-ahead.
+- Lock-free: the audio thread publishes it next to the read-ahead once per
+  block, from the stretcher's own getters (arithmetic, no allocation). No guard
+  (a hot poll getter). NULL source or out-pointer is `DCA_ERR_INVALID_ARG`.
+- The host converts it to song time at the rate the audio was made at and
+  subtracts it with the device output latency (DotCharter does this in its
+  playhead).
+- Evidence: the RT scenarios `RtStretcherLatencyMatchesTheHeardSong*` read the
+  song position back off the rendered output (a chirp) at 0.1x, 0.5x, 1.0x,
+  1.5x, with pitch shifts, on R2 and through the stem group, and
+  `RtStretcherLatencyFollowsASpeedChange*` across 1.5x -> 0.1x, 1.0x -> 0.5x and
+  0.5x -> 1.0x. R3: the audible position minus this latency is within 2 ms of
+  song of what comes out (3 ms after a speed change); R2 aligns its padded start
+  only roughly and stays within 12 ms. A mid-play PITCH change allocates inside
+  Rubber Band on the callback (seen while writing these scenarios; not this
+  export's code), so no scenario changes the pitch mid-play. `AbiV54Tests` pins the export, the refusals and the values a playing
+  source reports.
+- No ABI change, DotCharter #1242: the engine's own song clock (the one the chart
+  source follows, `TransportSource::readSongClockRt`) takes the same latency off
+  as song time at the current tempo, so the chart voice sounds with the heard
+  song instead of ahead of it. `RtChartClockMatchesTheHeardSong*` read the
+  scheduler's song time (`dca_chart_source_status.song_seconds`) against the
+  chirp at 0.1x, 0.5x, 1.0x, 1.5x, with pitch shifts and through the stem group.
+
 ## ABI v53 — separate levels for the metronome and the clap (DotCharter #1064)
 
 - `dca_engine_set_click_gain(engine, click_group, gain)` sets one click group's
@@ -154,6 +198,25 @@ drop is accounted on the PRODUCER side (`dca_engine_get_midi_timing_stats`'
   failed open the device stays CLOSED and the next call tries the same
   requested setup again. Another device opened: `DCA_ERR_NOT_FOUND`
   (`JuceDeviceReopenResult.OtherDeviceOpened`). NULL handle: `DCA_ERR_INVALID_ARG`.
+- **Bounded wait (DotCharter #1340, no ABI change):** the export no longer uses
+  `callSync`; `JuceHost::callBounded` (`dcsync::callBounded` in `SyncCall.h`)
+  posts the job with `callAsync` and waits at most `kReopenDeadlineMs` (10 s, under
+  the managed 15 s). On timeout it returns `DCA_ERR_DEVICE` and logs whether the
+  job is still inside the driver or never started (then it is skipped when it
+  runs). While a job is outstanding, `g_reopenBusy` refuses the next reopen at
+  once. Every driver step in `reopenDevice` logs `[reopen] ... (+N ms)`; JUCE's
+  ASIO log (`JUCE_ASIO_DEBUGGING=1`) reaches the engine log as `[juce] ASIO: ...`
+  through `JuceLogForwarder`. `RtBoundedCallGivesUpRefusesAndSkips`.
+- **ASIO silence watch (#1340):** after an unplug JUCE's ASIO reset timer
+  (`ASIOAudioIODevice::timerCallback`, 500 ms after the reset request) closes the
+  device and reloads the driver ON THE MESSAGE THREAD, which can hang with the
+  hardware gone and then blocks every message-thread call. A 50 ms message-thread
+  timer in the engine (`checkDeviceSilence`, logic in `DeviceSilenceWatch.h`)
+  closes an open, playing ASIO device whose callbacks have been silent for
+  max(200 ms, 4 blocks), which stops JUCE's timer before it reloads anything. The
+  snapshot goes to 0 Hz as before and the app's reopen opens a fresh device. Off
+  while the ASIO control panel is up or the lifecycle lock is held.
+  `RtDeviceSilenceWatchClosesOnlyAStoppedDevice`.
 - **Not on the audio path:** no callback code changed. `AbiV52Tests` (export,
   null handle, the render clock restarts from zero, which only a new device
   session does, then runs again, engine state kept, a stopped engine is
@@ -507,8 +570,15 @@ drop is accounted on the PRODUCER side (`dca_engine_get_midi_timing_stats`'
   `dcwem::WemAudioFormat`. `dca_source_open_file` on a `.wem`, and
   `dca_source_open_memory` with hint `"wem"` or no hint, now open it through the
   ordinary transport. It is decoded on the load thread by `tryPreloadIntoMemory`
-  into the 16-bit preload. `render_to_wav` and the stem separator still use the
-  basic format set only.
+  into the 16-bit preload. `render_to_wav` and the stem separator leave `.wem` out.
+- **One format list (DotCharter #1503):** every decode site registers its formats
+  through `src/EngineAudioFormats.h` (`dcformats::registerEngineFormats`), never
+  `registerBasicFormats()` (linted by `JuceFormatSetTests`). Its Windows Media
+  reader drops an MP3's info frame and encoder delay, read from the LAME tag or an
+  iTunes `iTunSMPB` comment (`src/Mp3Priming.h`): it decodes that lead on open,
+  because a Windows Media seek lands a few samples off, and returns an
+  `AudioSubsectionReader` with the padding cut as well. A LAME MP3 used to play
+  1,729 samples late at 44.1 kHz. No ABI change.
 - **Where it lives:** `src/wem/WemVorbisDecoder.{h,cpp}` is the decoder: a port of
   ww2ogg's `wwriff.cpp`/`codebook.cpp` that rebuilds the identification, comment
   and setup header PACKETS and feeds every audio packet to JUCE's bundled
@@ -1161,6 +1231,21 @@ a +12 dB stimulus through at 4.0, ON holds 0.966051 with 12.34 dB of reduction,
 `MasterLimiterAbiTests` / `MasterLimiterNullDeviceTests` (managed: the two-sided
 clamp, the NaN rejection, and that the stage is reached from a real audio
 callback at all).
+
+**True peaks (DotCharter #1813, no ABI change).** The detector is
+`dcdsp::TruePeakDetector` (`src/dsp/cores/dcdsp_truepeak.h`): the 4x
+oversampled estimate of the waveform between the samples (Kaiser-windowed sinc,
+16 taps per phase, the loudest grid point refined with a parabola), shared with
+the rig's `limiter` core. Sample peaks alone let the Rocksmith mix's song into a
+-0.4 dBFS ceiling reach about +1.6 dBTP. The estimate reaches the gain computer
+8 frames after its sample. The gain computer is now the target released by a
+one-pole, HELD as a sliding minimum over `L - 6` frames and BOX-AVERAGED over
+`L - 7`, so the gain lands on each sample's target exactly when it leaves the
+delay line (the one-pole attack landed early and took 0.6 dB too much off the
+#1808 song). The look-ahead and the reported latency are unchanged. Gated by
+`tests/dsp/limiter_true_peak_test.cpp` (ctest `limiter_true_peak`: a quarter-rate
+sine whose samples sit under the ceiling and band-limited pink noise, both
+limiters, true peak at most 0.1 dB over the ceiling against a 32x reference).
 
 ## Output render clock + scheduled clicks (ABI v26)
 

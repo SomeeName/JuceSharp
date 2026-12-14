@@ -486,6 +486,11 @@ public class PythonEnvManagerStreamingTests
     /// sleep RETURNED — present means waited out, absent means killed — paired
     /// with a start marker so "absent" cannot be satisfied by a child that never
     /// ran.
+    ///
+    /// The timeout is 10 s, not 2 s: on a busy machine a cold Python start can
+    /// take longer than 2 s, so the timeout fired before the script wrote its
+    /// start marker and the test failed for no real reason. The 60 s sleep stays
+    /// longer than the timeout, so the test still proves the child was killed.
     /// </summary>
     [Fact]
     public async Task RunStreaming_times_out_and_kills_child()
@@ -509,7 +514,7 @@ public class PythonEnvManagerStreamingTests
         var (ok, _, stderr) = await PythonEnvManager.RunStreaming(
             python,
             Quote(script),
-            TimeSpan.FromSeconds(2),
+            TimeSpan.FromSeconds(10),
             null,
             TestContext.Current.CancellationToken);
         sw.Stop();

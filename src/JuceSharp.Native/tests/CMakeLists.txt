@@ -189,6 +189,16 @@ add_executable(juce_sharp_lane_mixer_test lane_mixer_test.cpp)
 target_compile_features(juce_sharp_lane_mixer_test PRIVATE cxx_std_17)
 add_test(NAME lane_mixer COMMAND juce_sharp_lane_mixer_test)
 
+# Both look-ahead limiters hold TRUE peaks (DotCharter #1813): the master bus
+# limiter and the rig's limiter core against a 32x reference; header-only.
+add_executable(juce_sharp_limiter_true_peak_test dsp/limiter_true_peak_test.cpp)
+target_include_directories(juce_sharp_limiter_true_peak_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(juce_sharp_limiter_true_peak_test PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(juce_sharp_limiter_true_peak_test PRIVATE /O2)
+endif()
+add_test(NAME limiter_true_peak COMMAND juce_sharp_limiter_true_peak_test)
+
 # Dual-IR convolution: impulse numerics, compatibility and callback allocation.
 add_executable(juce_sharp_dualcab_test dualcab_test.cpp ${JUCESHARP_RIG_FACTORY_SOURCES})
 target_include_directories(juce_sharp_dualcab_test PRIVATE ${CMAKE_SOURCE_DIR}/src)

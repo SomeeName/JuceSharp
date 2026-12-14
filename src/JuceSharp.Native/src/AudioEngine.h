@@ -9,6 +9,7 @@
 #include <juce_dsp/juce_dsp.h>
 
 #include "dotcharter_audio.h"
+#include "DeviceSilenceWatch.h"
 #include "ExternalProcessInsert.h"
 #include "Int16PreloadSource.h"
 #include "LoadResampler.h"
@@ -167,6 +168,9 @@ public:
     /// into this engine: lock-free, any thread including the audio thread (the
     /// song clock), and 0 while no group is active.
     int    stemGroupReadAheadRt() const noexcept { return stemGroupReadAhead_.load(std::memory_order_acquire); }
+    /// The group stretcher's own latency as it last published it (ABI v54), in
+    /// output samples: lock-free, any thread, 0 while no group is active.
+    int    stemGroupLatencyRt() const noexcept { return stemGroupLatency_.load(std::memory_order_acquire); }
     /// A grouped stem was seeked: the shared stretcher's read-ahead is no
     /// longer the song's continuation (JuceSharp #32). Control thread; the
     /// stems move one by one, so this cannot be one step with their seeks.
@@ -1940,6 +1944,27 @@ private:
     juce::AudioSourcePlayer    player_;
     EngineCallback             callback_{*this};
     std::mutex                 sourcesMutex_;
+
+    // DotCharter #1340: closes an ASIO device whose callbacks stopped, before
+    // JUCE's own reset timer reloads a driver whose hardware is gone. See
+    // DeviceSilenceWatch.h. Runs on the message thread; started by start(),
+    // stopped by stop(). Declared after deviceManager_, so it goes first.
+    class SilenceTimer : public juce::Timer
+    {
+    public:
+        explicit SilenceTimer(AudioEngine& e) noexcept : owner_(e) {}
+        void timerCallback() override { owner_.checkDeviceSilence(); }
+    private:
+        AudioEngine& owner_;
+    };
+    static constexpr int       kSilenceTickMs = 50;
+    DeviceSilenceWatch         silenceWatch_;
+    SilenceTimer               silenceTimer_{*this};
+    /// Set while showAsioControlPanel is inside the driver's dialog: a buffer
+    /// change made there may pause the callbacks, and that is not a lost device.
+    std::atomic<bool>          controlPanelOpen_{false};
+    /// Message thread only (the silence timer).
+    void checkDeviceSilence();
     std::unordered_set<TransportSource*> sources_;
 
     // --- Stem group ------------------------------------------------------
@@ -1956,6 +1981,8 @@ private:
     // Written by stemGroupStretcher_'s audio-thread publish (its read-ahead
     // mirror) while the group exists; 0 otherwise.
     std::atomic<int>                                 stemGroupReadAhead_ { 0 };
+    // Its latency mirror, the same way (ABI v54).
+    std::atomic<int>                                 stemGroupLatency_ { 0 };
     std::atomic<float>                               stemGroupPitch_  { 0.0f };
     std::atomic<bool>          started_{false};
     // Set by a stop() that actually stopped. start() then REFUSES (#27): stop()
@@ -3993,13 +4020,23 @@ public:
     /// stretcher's read-ahead buffer so the audible playhead is reported
     /// when tempo != 1.
     double getAudiblePositionSeconds() const;
+    /// The stretcher's own processing latency (ABI v54, DotCharter #1239), in
+    /// output samples at the device rate, counted at the stretcher's tempo: how
+    /// long after the audible position that song time actually leaves the
+    /// stretcher (see RubberBandAudioSource::getLatencyOutputSamples). The audible position
+    /// already takes off the stretcher's READY output; this is the part still
+    /// inside its analysis window. 0 on the unity pass-through path and with no
+    /// stretcher. A grouped stem reports the shared stem-group stretcher's.
+    /// Lock-free, any thread: the value the audio thread last published.
+    int    getStretcherLatencySamples() const noexcept;
     double getLengthSeconds()   const;
     void   seekSeconds(double seconds);
 
     /// AUDIO THREAD, for the engine's song clock (ABI v38) only — and only
     /// while this source is bound, which is what keeps it alive. Reads the
-    /// audible position (the same number dca_source_get_audible_position_seconds
-    /// returns), the play flag, the seek generation and the effective tempo.
+    /// heard position (the audible position dca_source_get_audible_position_seconds
+    /// returns, minus the stretcher latency as song time at the current tempo,
+    /// DotCharter #1242), the play flag, the seek generation and the effective tempo.
     /// No lock: the transport's position, the stretcher's published read-ahead
     /// and the tempo are all plain reads or atomics.
     void readSongClockRt(double& position, bool& playing, uint32_t& seekGeneration,

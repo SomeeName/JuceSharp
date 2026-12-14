@@ -49,12 +49,39 @@ public:
     /// playback position so the playhead doesn't drift when tempo != 1.
     int getReadAheadOutputSamples() const noexcept;
 
-    /// A second home for the published read-ahead: the engine's stem-group
-    /// stretcher mirrors it into the engine, so a grouped source reads it
-    /// without touching this object. Control thread: set before this source is
-    /// added to a mixer, cleared after it was removed. Null = no mirror.
-    void setReadAheadMirror(std::atomic<int>* mirror) noexcept
-    { readAheadMirror_.store(mirror, std::memory_order_release); }
+    /// The stretcher's own processing latency (ABI v54, DotCharter #1239), in
+    /// output samples at the CURRENT tempo: times tempo / device rate it is the
+    /// song time between the read-ahead-compensated position and the song
+    /// actually coming out. It is the input the stretcher has taken but not yet
+    /// turned into output (its input buffer and analysis window, which
+    /// available() does not count).
+    ///
+    /// Counted, not estimated. Since the padded start, every pushed block is
+    /// queued with the tempo it was pushed at, and every kept output sample
+    /// consumes tempo-at-push input samples from the oldest block (output is
+    /// made in order). The padded start aligns the first kept output sample
+    /// with the first real input sample, so the input left queued is exactly
+    /// how far the output trails the inner — through a tempo change too, which
+    /// a single "window at the current ratio" figure gets wrong until the old
+    /// audio has drained. Reported as queuedInput / tempo - available: the
+    /// audible position already took available * tempo off, so the two
+    /// together subtract the queued input exactly. The same count works for R2
+    /// and R3 at any ratio and pitch (their buffering differs). Measured against
+    /// the heard song by the RtStretcherLatencyMatchesTheHeardSong* scenarios.
+    /// 0 when the fast-bypass path is active or before any audio was pulled.
+    /// Lock-free: the value the audio thread last published.
+    int getLatencyOutputSamples() const noexcept;
+
+    /// A second home for the published read-ahead and latency: the engine's
+    /// stem-group stretcher mirrors them into the engine, so a grouped source
+    /// reads them without touching this object. Control thread: set before
+    /// this source is added to a mixer, cleared after it was removed. Null =
+    /// no mirror.
+    void setReadAheadMirror(std::atomic<int>* readAhead, std::atomic<int>* latency = nullptr) noexcept
+    {
+        latencyMirror_.store(latency, std::memory_order_release);
+        readAheadMirror_.store(readAhead, std::memory_order_release);
+    }
 
     /// Which Rubber Band engine the stretcher was actually built with at the
     /// last prepareToPlay: true = R2 (Faster), false = R3 (Finer). Test hook —
@@ -120,6 +147,32 @@ private:
     bool                                          preparedFaster_ = false;
 
     void applyRatiosLocked();
+    /// Grows every Rubber Band buffer that a later ratio change could grow
+    /// (on the audio thread) to its largest size now, on the control thread,
+    /// and leaves the stretcher reset at 1.0 / 1.0. prepareToPlay, on a
+    /// stretcher the callback cannot see yet (no lock needed).
+    static void presizeForRatioRange(RubberBand::RubberBandStretcher& s, int numChannels, int chunk);
+    /// A padded start of `s` at `pitch` and speed 1 fed a noise burst; channel
+    /// 0 of the output, start delay dropped. Control thread (allocates).
+    static std::vector<float> renderProbe(RubberBand::RubberBandStretcher& s, int numChannels, int chunk,
+                                          double pitch);
+    /// How many samples `late` runs behind `reference` (cross-correlation).
+    static int probeLag(const std::vector<float>& late, const std::vector<float>& reference);
+    /// What prepareToPlay's probe depends on; its answers are cached per key
+    /// for the process (control thread only, own mutex).
+    struct StaleKey { int sampleRate, channels; bool faster; int chunk, maxProcess; };
+    static bool lookupStale(const StaleKey& k, double& below, double& above);
+    static void storeStale(const StaleKey& k, double below, double above);
+    /// The stale resampler fill a restart begins with, in output samples at the
+    /// applied ratios (see prepareToPlay). Caller holds stretcherMutex_.
+    int staleResamplerOutputLocked() const;
+    /// The same at the given pitch scale and time ratio.
+    double staleResamplerOutputAt(double pitch, double time) const noexcept;
+    /// Measured in prepareToPlay, in the resampler's input samples, for each
+    /// side of pitch 1.0. Guarded by stretcherMutex_.
+    double staleResamplerBelow_ = 0.0;
+    double staleResamplerAbove_ = 0.0;
+
     /// The stretch path of getNextAudioBlock. Caller must hold stretcherMutex_.
     void renderStretchedLocked(const juce::AudioSourceChannelInfo& info);
     /// Start stretching a CLEAN stretcher from the inner's current position:
@@ -165,13 +218,43 @@ private:
     /// releaseResources() from resetting it mid-call.
     std::atomic<int>                              readAheadOut_ { 0 };
     std::atomic<std::atomic<int>*>                readAheadMirror_ { nullptr };
-    /// Stores readAheadOut_ and, when set, the mirror. Every publish goes here.
-    void publishReadAhead(int samples) noexcept
+    /// The stretcher latency, published next to the read-ahead (and 0 wherever
+    /// the read-ahead is published as 0: nothing is being stretched there).
+    std::atomic<int>                              latencyOut_ { 0 };
+    std::atomic<std::atomic<int>*>                latencyMirror_ { nullptr };
+    /// Stores readAheadOut_, latencyOut_ and, when set, their mirrors. Every
+    /// publish goes here.
+    void publishReadAhead(int samples, int latency = 0) noexcept
     {
         readAheadOut_.store(samples, std::memory_order_release);
+        latencyOut_.store(latency, std::memory_order_release);
         if (auto* mirror = readAheadMirror_.load(std::memory_order_acquire))
             mirror->store(samples, std::memory_order_release);
+        if (auto* mirror = latencyMirror_.load(std::memory_order_acquire))
+            mirror->store(latency, std::memory_order_release);
     }
+    /// The current latency from the queue below. Audio thread, under the lock.
+    int stretcherLatencyLocked(int available) const noexcept;
+    /// The real input pushed since the padded start and not yet turned into
+    /// kept output, oldest first, each block with the tempo it was pushed at
+    /// (see getLatencyOutputSamples). A fixed ring: no allocation on the audio
+    /// thread. A block that would overflow it is merged into the newest entry
+    /// (at 0.1x a full analysis window is about a dozen blocks, far below the
+    /// capacity). Touched only under stretcherMutex_.
+    struct QueuedInput { double input; double tempo; };
+    static constexpr int                          kQueueCapacity = 256;
+    QueuedInput                                   queue_[kQueueCapacity] {};
+    int                                           queueHead_  = 0;
+    int                                           queueCount_ = 0;
+    double                                        queuedInput_ = 0.0;
+    /// The tempo the last applyRatiosLocked set (what the stretcher runs at).
+    double                                        appliedTempo_ = 1.0;
+    void clearQueueLocked() noexcept { queueHead_ = 0; queueCount_ = 0; queuedInput_ = 0.0; }
+    void queuePushLocked(double input) noexcept;
+    void queueConsumeOutputLocked(double output) noexcept;
+    /// A ratio change: the newest `input` samples (not analysed yet) are
+    /// counted at `tempo` from now on.
+    void retagNewestLocked(double input, double tempo) noexcept;
 
     juce::AudioBuffer<float>                      pullBuffer_;
     juce::AudioBuffer<float>                      retrieveBuffer_;

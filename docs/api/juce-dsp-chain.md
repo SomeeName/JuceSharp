@@ -99,9 +99,8 @@ routing, not level.
 
 Every call pins the engine handle for its duration, so one racing an engine
 `Dispose()` surfaces as a caught `ObjectDisposedException` and never a read
-through freed native memory. That is the difference between this and binding
-`dca_engine_dsp_*` against `JuceAudioEngine.NativeHandle` yourself, which is
-unpinned. Poll-shaped members (`MeteringEnabled` getter, `TryReadMeters`,
+through freed native memory. The raw engine handle is internal, so this is the
+only way in from outside the wrapper. Poll-shaped members (`MeteringEnabled` getter, `TryReadMeters`,
 `JuceDspNode.LatencySamples`, `JuceDspNode.Meter`) no-op instead of throwing,
 like every other `TryAcquire` reader in the wrapper.
 

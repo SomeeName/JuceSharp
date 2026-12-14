@@ -250,6 +250,7 @@ set(JUCESHARP_CORE_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/RtDiag.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/SeqlockClock.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/SyncCall.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeviceSilenceWatch.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/DspModule.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/DspChain.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/IdleSleep.h
@@ -310,6 +311,11 @@ set(JUCESHARP_CORE_DEFINITIONS
     # AbiSentinelAndAliasTests reads this set block up to the first one.
     JUCE_USE_OPUS=0
     JUCE_USE_MP3AUDIOFORMAT=0
+    # DotCharter #1340: JUCE's ASIO code logs every driver step - reset
+    # requests, driver reloads, init errors - through juce::Logger when this
+    # is on. JuceHost installs a Logger that forwards to the engine log, so a
+    # replug that hangs inside the driver leaves a trail in the app log.
+    JUCE_ASIO_DEBUGGING=1
     DOTCHARTER_AUDIO_EXPORTS=1
     # dca_version_string() is built from these — see dotcharter_audio.cpp. In
     # JUCESHARP_CORE_DEFINITIONS rather than on the juce_sharp target alone so

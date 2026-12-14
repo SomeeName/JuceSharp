@@ -38,7 +38,7 @@ public static class JuceWemEncoder
             throw new ArgumentException($"Only {SampleRate} Hz stereo can be encoded (got {sampleRate} Hz, {channels} ch).");
         if (interleaved.IsEmpty || interleaved.Length % channels != 0)
             throw new ArgumentException("The audio must be a non-empty run of whole stereo frames.", nameof(interleaved));
-        JuceWemDecoder.EnsureAbi();
+        NativeAbi.EnsureVerified();
 
         nint data;
         long size;

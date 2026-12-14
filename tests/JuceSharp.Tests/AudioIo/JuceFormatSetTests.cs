@@ -79,4 +79,27 @@ public sealed class JuceFormatSetTests
             "JUCE's OpusAudioFormat is compiled in (JUCE_USE_OPUS defaults to 1 since 9.0.3); "
             + "native Opus is its own change, not part of the port");
     }
+
+    /// <summary>
+    /// Every native decode opens files through the one list in
+    /// <c>EngineAudioFormats.h</c>, whose Windows Media reader drops an MP3's
+    /// encoder priming (DotCharter #1503). A site that calls
+    /// <c>registerBasicFormats()</c> itself would put that MP3 39 ms later than
+    /// playback, the waveform and the other decodes do.
+    /// </summary>
+    [Fact]
+    public void Every_native_decode_site_shares_the_gapless_format_list()
+    {
+        var dir = Path.GetDirectoryName(AbiV37Tests.FindRepoFile("src/JuceSharp.Native/src/AudioEngine.cpp"))!;
+        var offenders = Directory.EnumerateFiles(dir, "*.*", SearchOption.AllDirectories)
+            .Where(f => f.EndsWith(".cpp", StringComparison.Ordinal) || f.EndsWith(".h", StringComparison.Ordinal))
+            .Where(f => !f.EndsWith("EngineAudioFormats.h", StringComparison.Ordinal))
+            .Where(f => File.ReadAllText(f).Contains("registerBasicFormats()", StringComparison.Ordinal))
+            .Select(Path.GetFileName)
+            .ToList();
+        Assert.True(offenders.Count == 0, "registerBasicFormats() outside EngineAudioFormats.h: " + string.Join(", ", offenders));
+
+        var audioEngine = File.ReadAllText(Path.Combine(dir, "AudioEngine.cpp"));
+        Assert.Contains("dcformats::registerEngineFormats(", audioEngine, StringComparison.Ordinal);
+    }
 }

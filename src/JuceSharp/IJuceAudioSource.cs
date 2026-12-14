@@ -18,6 +18,9 @@ public interface IJuceAudioSource : IDisposable
     /// <inheritdoc cref="JuceAudioSource.AudiblePosition" />
     TimeSpan AudiblePosition { get; }
 
+    /// <inheritdoc cref="JuceAudioSource.StretcherLatencySamples" />
+    int StretcherLatencySamples { get; }
+
     /// <inheritdoc cref="JuceAudioSource.Length" />
     TimeSpan Length { get; }
 

@@ -6,6 +6,8 @@
 #include <cstring>
 #include <vector>
 
+#include "dsp/cores/dcdsp_truepeak.h"
+
 namespace dotcharter {
 
 /// Look-ahead soft limiter over the FINAL master bus (ABI v34).
@@ -28,7 +30,7 @@ namespace dotcharter {
 /// limiter rather than a clipper: the gain is already down by the time the
 /// peak it is reacting to reaches the output.
 ///
-/// FIVE THINGS ARE LOAD-BEARING.
+/// SIX THINGS ARE LOAD-BEARING.
 ///
 /// 1. **SWITCHED OFF, IT IS NOT IN THE PATH AT ALL** — not a delay line
 ///    running at unity gain, not a memcpy, nothing. The output is
@@ -73,11 +75,19 @@ namespace dotcharter {
 ///    every attack punches through and the backstop clamp does all the work —
 ///    i.e. it degrades to a clipper. The window minimum sees the peak `L`
 ///    samples early, which is exactly the advance the delay line buys.
+///    Since #1813 the chain is: the target, released by a one-pole (down at
+///    once, up at the release time), then HELD as a sliding minimum, then a
+///    BOX AVERAGE over the frames the gain has to land in. Every value in the
+///    box covers the sample leaving the delay line, so the gain reaches that
+///    sample's target exactly when it arrives, ramping in a straight line.
+///    The one-pole attack it replaced landed early and exponentially, which
+///    took 0.3 to 0.6 dB more off dense material than it needed once the
+///    detector read true peaks (the #1808 song fell outside 0.5 dB of the game).
 ///    Computed with a monotonic deque over pre-sized arrays: O(1) amortised,
 ///    no allocation, no per-sample O(L) scan (L is up to 288 samples at
 ///    192 kHz, which a naive rescan would turn into 288 ops per sample).
 ///
-/// 4. **No transcendental on the callback.** Both smoothing coefficients are
+/// 4. **No transcendental on the callback.** The release coefficient is
 ///    the first-order `k = dt/tau` form the ABI v30 node meters use, so a
 ///    release-time change costs a divide and not an `exp`. The `release_ms`
 ///    -> coefficient conversion is cached against the last value seen.
@@ -98,6 +108,17 @@ namespace dotcharter {
 ///    block report 0 for ever — including for every later block that WAS
 ///    delayed, i.e. the same 1 ms error with the sign flipped. See
 ///    `latencySamples()`.
+///
+/// 6. **It holds TRUE peaks, not sample peaks (#1813).** The detector is
+///    `dcdsp::TruePeakDetector`: the 4x oversampled estimate of the waveform
+///    BETWEEN the samples, which is what a DAC or the streaming mirror's encoder
+///    rebuilds. With sample peaks only, the Rocksmith mix's song into a
+///    -0.4 dBFS ceiling reached about +1.6 dBTP. The estimate arrives
+///    `TruePeakDetector::kLatency` frames late, so the gain computer sees each
+///    peak that much less than the look-ahead early, and the box average is
+///    timed for the shorter run (`L - kLatency + 1`). The reported latency does
+///    not change. The clamp below still bounds the SAMPLES; the true peak is
+///    held by the gain having landed in time.
 class MasterLimiter
 {
 public:
@@ -124,12 +145,16 @@ public:
         lookahead_ = std::max(1, std::min(lookahead_, 4096));
 
         delay_.assign((size_t) channels_ * (size_t) lookahead_, 0.0f);
-        dqVal_.assign((size_t) lookahead_ + 1, 0.0f);
-        dqIdx_.assign((size_t) lookahead_ + 1, 0LL);
+        dqVal_.assign((size_t) lookahead_ + 2, 0.0f);
+        dqIdx_.assign((size_t) lookahead_ + 2, 0LL);
 
-        // tau = L/4 samples: the one-pole is within ~2 % of the window minimum
-        // after a full look-ahead window, and the clamp covers the remainder.
-        attackCoef_ = std::min(1.0f, 4.0f / (float) lookahead_);
+        // The true-peak estimate reaches the gain computer kLatency frames
+        // after its sample, so the gain has L - kLatency + 1 frames to land in
+        // (rule 3): that is the box average's length, and the hold is one
+        // longer so a sample's gain also covers the interval before it.
+        tp_.prepare(channels_);
+        attackRun_ = std::max(1, lookahead_ - dcdsp::TruePeakDetector::kLatency + 1);
+        box_.assign((size_t) attackRun_, 1.0f);
         // A re-prepare IS the fix for the skip: the stage is now sized for this
         // device, so the count starts again.
         skipped_.store(0, std::memory_order_relaxed);
@@ -151,8 +176,9 @@ public:
         writePos_  = 0;
         sampleIdx_ = 0;
         dqHead_ = dqCount_ = 0;
-        gain_   = 1.0f;
+        resetGain();
         wasEnabled_ = false;
+        tp_.reset();
         reductionEnv_.store(1.0f, std::memory_order_relaxed);
     }
 
@@ -245,7 +271,8 @@ public:
                 // of a std::fill over the delay line on the callback.
                 std::fill(delay_.begin(), delay_.end(), 0.0f);
                 writePos_ = 0; sampleIdx_ = 0; dqHead_ = dqCount_ = 0;
-                gain_ = 1.0f;
+                resetGain();
+                tp_.reset();
                 wasEnabled_ = false;
             }
             reductionEnv_.store(1.0f, std::memory_order_relaxed);
@@ -276,15 +303,16 @@ public:
 
         for (int i = 0; i < numSamples; ++i)
         {
-            // --- peak of the INCOMING (undelayed) frame -------------------
+            // --- TRUE peak of the incoming frames (rule 6) ----------------
             float peak = 0.0f;
             for (int ch = 0; ch < numChannels; ++ch)
             {
                 const float* p = out[ch];
                 if (p == nullptr) continue;
-                const float a = std::abs(p[i]);
+                const float a = tp_.push(ch, p[i]);
                 if (a > peak) peak = a;
             }
+            tp_.advance();
 
             // A non-finite sample cannot reach here in the shipping path (the
             // scrub runs immediately above), but a target computed from one
@@ -293,22 +321,24 @@ public:
             if (std::isfinite(peak) && peak > ceilingLin)
                 target = ceilingLin / peak;
 
-            // --- sliding minimum of the last L targets --------------------
-            pushTarget(target, L);
-            const float windowMin = dqVal_[(size_t) dqHead_];
-
-            // --- one-pole toward it, per SAMPLE ---------------------------
-            const float coef = (windowMin < gain_) ? attackCoef_ : releaseCoef;
-            gain_ += (windowMin - gain_) * coef;
-            if (! std::isfinite(gain_)) gain_ = 1.0f;
-            gain_ = std::min(1.0f, std::max(0.0f, gain_));
-            // SNAP to unity once the release is within half a thousandth of unity of
-            // it. A one-pole approaches its target asymptotically and never
+            // --- release: a one-pole UP toward the target, instant DOWN ---
+            if (target < released_) released_ = target;
+            else released_ += (target - released_) * releaseCoef;
+            if (! std::isfinite(released_)) released_ = 1.0f;
+            // SNAP to unity once the release is within half a thousandth of it.
+            // A one-pole approaches its target asymptotically and never
             // arrives, so without this the limiter multiplies EVERY later
             // sample by 0.99989 for the rest of the session — and the OFF
             // state, which is just this release running to unity, would never
             // become the bit-exact pass-through it is documented to be.
-            if (windowMin >= 1.0f && gain_ > 0.9995f) gain_ = 1.0f;
+            if (target >= 1.0f && released_ > 0.9995f) released_ = 1.0f;
+
+            // --- hold: sliding minimum over attackRun + 1 frames ----------
+            pushTarget(released_, attackRun_ + 1);
+            const float held = dqVal_[(size_t) dqHead_];
+
+            // --- attack: box average of the held value over attackRun -----
+            gain_ = boxAverage(held);
             if (gain_ < blockMinGain) blockMinGain = gain_;
 
             // --- delay line, then the gain, then the backstop -------------
@@ -352,6 +382,40 @@ public:
     }
 
 private:
+    void resetGain() noexcept
+    {
+        gain_ = 1.0f;
+        released_ = 1.0f;
+        std::fill(box_.begin(), box_.end(), 1.0f);
+        boxPos_ = 0;
+        boxSum_ = (double) box_.size();
+        boxBelowUnity_ = 0;
+    }
+
+    /// Running mean of the last attackRun_ held values. Every one of them is
+    /// at or below the target of the sample now leaving the delay line (the
+    /// hold covers it in each), so the mean is too: the gain lands exactly
+    /// when the peak arrives, ramping in a straight line rather than the
+    /// one-pole's early exponential. Exactly unity once every value is, so the
+    /// running sum's rounding never leaves a residue on the bypass path.
+    float boxAverage(float held) noexcept
+    {
+        const int n = (int) box_.size();
+        float& slot = box_[(size_t) boxPos_];
+        if (slot < 1.0f) --boxBelowUnity_;
+        if (held < 1.0f) ++boxBelowUnity_;
+        boxSum_ += (double) held - (double) slot;
+        slot = held;
+        if (++boxPos_ >= n) boxPos_ = 0;
+        if (boxBelowUnity_ == 0)
+        {
+            boxSum_ = (double) n;
+            return 1.0f;
+        }
+        const float g = (float) (boxSum_ / (double) n);
+        return std::isfinite(g) ? std::min(1.0f, std::max(0.0f, g)) : 1.0f;
+    }
+
     /// Monotonic-deque push for the sliding window minimum. Amortised O(1);
     /// every array is sized in prepare().
     void pushTarget(float t, int L) noexcept
@@ -384,6 +448,7 @@ private:
 
     std::vector<float> delay_;
     int                writePos_   = 0;
+    dcdsp::TruePeakDetector tp_;
 
     std::vector<float>     dqVal_;
     std::vector<long long> dqIdx_;
@@ -393,7 +458,12 @@ private:
 
     bool  wasEnabled_ = false;   // audio thread only: the OFF-edge clear latch
     float gain_       = 1.0f;
-    float attackCoef_ = 0.1f;
+    float released_   = 1.0f;     // the release-smoothed target (rule 3)
+    int   attackRun_  = 1;        // L - TruePeakDetector::kLatency + 1
+    std::vector<float> box_;      // the last attackRun_ held values
+    int    boxPos_        = 0;
+    double boxSum_        = 0.0;
+    int    boxBelowUnity_ = 0;
     float cachedReleaseMs_   = -1.0f;
     float cachedReleaseCoef_ = 0.0f;
 

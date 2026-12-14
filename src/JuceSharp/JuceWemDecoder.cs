@@ -101,7 +101,7 @@ public sealed class JuceWemDecoder : IDisposable
     public static JuceWemDecoder OpenFile(string path, JuceWemVariant variant = JuceWemVariant.Auto)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
-        EnsureAbi();
+        NativeAbi.EnsureVerified();
         JuceAudioEngine.Check(NativeMethods.WemOpenFile(path, (int)variant, out var handle), "wem_open_file");
         return new JuceWemDecoder(handle);
     }
@@ -111,7 +111,7 @@ public sealed class JuceWemDecoder : IDisposable
     public static unsafe JuceWemDecoder OpenMemory(ReadOnlySpan<byte> data, JuceWemVariant variant = JuceWemVariant.Auto)
     {
         if (data.IsEmpty) throw new ArgumentException("A .wem cannot be empty.", nameof(data));
-        EnsureAbi();
+        NativeAbi.EnsureVerified();
         nint handle;
         fixed (byte* p = data)
             JuceAudioEngine.Check(NativeMethods.WemOpenMemory(p, (nuint)data.Length, (int)variant, out handle), "wem_open_memory");
@@ -183,17 +183,6 @@ public sealed class JuceWemDecoder : IDisposable
 
     private nint Acquire()
         => (_owner ?? throw new ObjectDisposedException(nameof(JuceWemDecoder))).Acquire(nameof(JuceWemDecoder));
-
-    private static int _abiChecked;
-
-    internal static void EnsureAbi()
-    {
-        if (Volatile.Read(ref _abiChecked) != 0) return;
-        var actual = NativeMethods.AbiVersion();
-        if (actual != NativeMethods.ExpectedAbiVersion)
-            throw new JuceAbiMismatchException(NativeMethods.ExpectedAbiVersion, actual);
-        Volatile.Write(ref _abiChecked, 1);
-    }
 
     /// <summary>Frees the native decoder (waits for an in-flight read).</summary>
     public void Dispose()

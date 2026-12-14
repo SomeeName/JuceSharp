@@ -40,8 +40,11 @@ namespace JuceSharp;
 /// </summary>
 public interface IJuceAudioEngine : IDisposable
 {
-    /// <inheritdoc cref="JuceAudioEngine.NativeHandle" />
-    nint NativeHandle { get; }
+    /// <inheritdoc cref="JuceAudioEngine.InstanceId" />
+    long InstanceId { get; }
+
+    /// <inheritdoc cref="JuceAudioEngine.IsAlive" />
+    bool IsAlive { get; }
 
     /// <inheritdoc cref="JuceAudioEngine.SampleRate" />
     int SampleRate { get; }

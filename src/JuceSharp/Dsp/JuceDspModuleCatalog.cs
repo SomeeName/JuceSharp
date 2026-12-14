@@ -120,12 +120,24 @@ public static class JuceDspModuleCatalog
     /// <summary>Every module type the native engine can build, in catalogue
     /// order.</summary>
     /// <exception cref="DllNotFoundException">The native DLL is not deployed.</exception>
-    public static IReadOnlyList<JuceDspModuleInfo> Modules => s_modules.Value;
+    /// <exception cref="JuceAbiMismatchException">The loaded DLL was built for a different ABI.</exception>
+    public static IReadOnlyList<JuceDspModuleInfo> Modules
+    {
+        get
+        {
+            NativeAbi.EnsureVerified();
+            return s_modules.Value;
+        }
+    }
 
     /// <summary>Look one module type up by its persisted id, or null when the
     /// engine has no such type (a preset from a newer build, say).</summary>
     public static JuceDspModuleInfo? Find(string moduleTypeId)
-        => moduleTypeId is not null && s_byId.Value.TryGetValue(moduleTypeId, out var m) ? m : null;
+    {
+        if (moduleTypeId is null) return null;
+        NativeAbi.EnsureVerified();
+        return s_byId.Value.TryGetValue(moduleTypeId, out var m) ? m : null;
+    }
 
     /// <summary>ABI v34 capability bits. A DLL without the export is not an
     /// error — it is an older engine, and the honest answer there is "no".</summary>

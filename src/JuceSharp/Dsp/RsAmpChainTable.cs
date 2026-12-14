@@ -320,13 +320,25 @@ public static class JuceRsAmpTable
     {
         ArgumentNullException.ThrowIfNull(blob);
         if (blob.Length == 0) return false;
+        NativeAbi.EnsureVerified();
         return NativeMethods.RsAmpSetTable(blob, blob.Length) == NativeMethods.DcaStatus.Ok;
     }
 
     /// <summary>Unloads the table: every <c>rsamp</c> module dips and then passes audio through.</summary>
-    public static void Unload() => NativeMethods.RsAmpSetTable(null, 0);
+    public static void Unload()
+    {
+        NativeAbi.EnsureVerified();
+        NativeMethods.RsAmpSetTable(null, 0);
+    }
 
     /// <summary>How many rows the loaded table has a chain for; 0 when none is loaded
     /// (<c>dca_rsamp_table_row_count</c>).</summary>
-    public static int LoadedRowCount => NativeMethods.RsAmpTableRowCount();
+    public static int LoadedRowCount
+    {
+        get
+        {
+            NativeAbi.EnsureVerified();
+            return NativeMethods.RsAmpTableRowCount();
+        }
+    }
 }

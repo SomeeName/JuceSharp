@@ -9,6 +9,14 @@
 // backstop — re-implemented here as a pure dcdsp core, because a DspModule may
 // not reach into the engine's own bus stages.
 //
+// The detector is the 4x oversampled TRUE peak (dcdsp_truepeak.h, #1813), so the
+// ceiling holds the waveform between the samples too, not only the samples: a
+// tone on the Rocksmith mix's -1.7 dBFS ceiling used to reach about -1.2 dBTP.
+// The estimate arrives TruePeakDetector::kLatency (8) frames after its sample,
+// so the attack is timed for the look-ahead minus those frames. A look-ahead of
+// 8 frames or less (under about 0.17 ms at 48 kHz) sees the peak late; there the
+// backstop clamp still bounds the samples, but not the true peak.
+//
 // EASY TO GET WRONG, three ways:
 //  * The gain computer MUST be the window minimum, not the instantaneous
 //    target. With the instantaneous one the smoother only starts moving when
@@ -35,6 +43,7 @@
 #ifndef DCDSP_PRIMITIVES_H
 #include "dcdsp_primitives.h"   // SmoothedValue
 #endif
+#include "dcdsp_truepeak.h"
 
 #include <cmath>
 #include <cstddef>
@@ -65,6 +74,7 @@ public:
         ring_.assign((size_t) nch_ * (size_t) maxDelay_, 0.0f);
         dqVal_.assign((size_t) maxDelay_ + 1, 0.0f);
         dqIdx_.assign((size_t) maxDelay_ + 1, 0LL);
+        tp_.prepare(nch_);
 
         gainSmooth_.reset(sr_, kGainRampSeconds);
         tapFade_.reset(sr_, kTapFadeSeconds);
@@ -83,6 +93,7 @@ public:
         sampleIdx_ = 0;
         dqHead_ = dqCount_ = 0;
         gain_ = 1.0f;
+        tp_.reset();
     }
 
     void setParams(const LimiterParams& p) {
@@ -116,16 +127,17 @@ public:
         for (int n = 0; n < numFrames; ++n) {
             const float inGain = gainSmooth_.next();
 
-            // --- input gain, then the peak of the INCOMING frame ------------
+            // --- input gain, then the TRUE peak of the incoming frames -----
             float peak = 0.0f;
             for (int ch = 0; ch < nch; ++ch) {
                 float* p = channels[ch];
                 if (p == nullptr) continue;
                 const float v = p[n] * inGain;
                 p[n] = v;
-                const float a = std::fabs(v);
+                const float a = tp_.push(ch, v);
                 if (a > peak) peak = a;
             }
+            tp_.advance();
 
             float target = 1.0f;
             if (std::isfinite(peak) && peak > ceilLin) target = ceilLin / peak;
@@ -224,10 +236,13 @@ private:
         lookaheadTarget_ = (int) std::lround(sr_ * (double) p_.lookaheadMs / 1000.0);
         if (lookaheadTarget_ < 1) lookaheadTarget_ = 1;            // never 0: see latencySamples()
         if (lookaheadTarget_ > maxDelay_ - 1) lookaheadTarget_ = maxDelay_ - 1;
-        // tau = L/4 samples: the one-pole is within ~2 % of the window minimum
-        // after a full window and the clamp covers the remainder. dt/tau, so a
-        // release change costs a divide and not an exp() on the callback.
-        attackCoef_  = std::fmin(1.0f, 4.0f / (float) lookaheadTarget_);
+        // The true-peak estimate arrives kLatency frames after its sample, so
+        // the attack has L - kLatency frames to land in; tau = a fifth of that
+        // leaves ~1 % when the peak reaches the output, and the clamp covers the
+        // samples' remainder. dt/tau, so a release change costs a divide and
+        // not an exp() on the callback.
+        const int attackRun = lookaheadTarget_ - TruePeakDetector::kLatency;
+        attackCoef_  = std::fmin(1.0f, 5.0f / (float) (attackRun > 1 ? attackRun : 1));
         const float tau = std::fmax(1.0f, p_.releaseMs * (float) sr_ * 0.001f);
         releaseCoef_ = std::fmin(1.0f, 1.0f / tau);
     }
@@ -269,6 +284,7 @@ private:
     float releaseCoef_ = 0.01f;
     SmoothedValue gainSmooth_;
     SmoothedValue tapFade_;
+    TruePeakDetector tp_;
 };
 
 } // namespace dcdsp

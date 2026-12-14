@@ -36,7 +36,8 @@ public sealed class FakeJuceAudioEngine : IJuceAudioEngine
         Record(nameof(Dispose));
         Disposed = true;
     }
-    public nint NativeHandle { get => default; }
+    public long InstanceId { get => default; }
+    public bool IsAlive { get => default; }
     public int SampleRate { get; set; } = 48000;
     public int BufferFrames { get => default; }
     public int OutputLatencySamples { get => default; }

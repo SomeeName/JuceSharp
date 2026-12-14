@@ -72,7 +72,7 @@
 * [ChannelMask](api/channel-mask.md)
 * [XrunStats](api/xrun-stats.md)
 * [JuceDspChain (tone rig)](api/juce-dsp-chain.md)
-* [JuceDspMeters](api/juce-dsp-meters.md)
+* [JuceDspNodeMeter](api/juce-dsp-meters.md)
 * [WavWriter](api/wav-writer.md)
 * [JuceAudioException](api/juce-audio-exception.md)
 * [JuceLog](api/juce-log.md)

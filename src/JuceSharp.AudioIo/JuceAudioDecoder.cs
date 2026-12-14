@@ -26,6 +26,7 @@ public static class JuceAudioDecoder
         // ownership of a malloc'd buffer that this method has no way to return
         // — so every probe leaked frames * channels * 4 bytes and paid a full
         // decode for metadata the header serves for free.
+        NativeAbi.EnsureVerified();
         var status = NativeMethods.ProbeAudioFile(path, nint.Zero, out var sr, out var ch, out var frames);
         ThrowIfError(status, path, "probe");
         return (sr, ch, frames);
@@ -42,6 +43,7 @@ public static class JuceAudioDecoder
         // Probe + decode are a single native call when out_samples != null.
         // We pass via two-step to allow the native side to return the
         // freshly-allocated buffer pointer.
+        NativeAbi.EnsureVerified();
         var status = NativeMethods.DecodeAudioFile(path, out var ptr, out var sr, out var ch, out var frames);
         ThrowIfError(status, path, "decode");
         if (ptr == nint.Zero) throw new InvalidOperationException($"Native decode returned null for '{path}'.");

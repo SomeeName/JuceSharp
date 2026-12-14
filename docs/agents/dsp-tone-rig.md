@@ -130,7 +130,8 @@ now the rule for ANY new module:
   partition of latency, 385 ns/sample at a 2 s IR — the cab's DIRECT FIR stays
   because its zero-latency contract cannot survive a partition, see the cab
   bullet), and `MasterLimiter.h`'s sliding-minimum design re-implemented as the
-  `limiter` core. Every tracker-based pitch module (`pitchcorrect`, `basssynth`, `diatonicharm`)
+  `limiter` core (both detect the 4x TRUE peak through `dcdsp_truepeak.h`, #1813;
+  a look-ahead of 8 samples or less sees the true peak late). Every tracker-based pitch module (`pitchcorrect`, `basssynth`, `diatonicharm`)
   carries its own native autocorrelation tracker — the managed CQT/YIN are
   NOT reachable from the callback.
 - **New param SHAPES the pedalboard UI has never rendered:** a string param

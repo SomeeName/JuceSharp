@@ -80,6 +80,7 @@ public sealed class NonFiniteFloatRejectionTests : IDisposable
         AssertFloat1(x => NativeMethods.EngineSetPlayerMonitorGain(h, 0, x), 0.5f,
                      "set_player_monitor_gain");
         AssertFloat1(x => NativeMethods.EngineSetEqTrim(h, x), -3.0f, "set_eq_trim");
+        AssertFloat1(x => NativeMethods.EngineSetClickGain(h, 0, x), 1.0f, "set_click_gain");
 
         // ABI v34 master-bus ceiling: poison each of its two floats in turn, so
         // a guard on only the first is caught. A NaN CEILING would be the worst
@@ -235,7 +236,7 @@ public sealed class NonFiniteFloatRejectionTests : IDisposable
             "EngineSetMasterVolume", "EngineSetMonitorGain", "EngineSetInputGain",
             "EngineSetInstrumentGain", "EngineSetInputPitchShift",
             "EngineSetPlayerInputPitchShift", "EngineSetPlayerMonitorGain",
-            "EngineSetEqTrim", "EngineSetStemGroupTempo", "EngineSetStemGroupPitch",
+            "EngineSetEqTrim", "EngineSetClickGain", "EngineSetStemGroupTempo", "EngineSetStemGroupPitch",
             "EngineSetHighPass", "EngineSetLowPass", "EngineSetBandPass",
             "EngineSetEqBand", "EngineSetMasterLimiter",
             "EngineChartSourceSetParamsForPlayer",

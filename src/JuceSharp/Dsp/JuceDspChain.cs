@@ -29,9 +29,8 @@ namespace JuceSharp.Dsp;
 ///         Every call pins the engine handle for its duration, so one racing an
 ///         engine <see cref="JuceAudioEngine.Dispose()" /> surfaces as a caught
 ///         <see cref="ObjectDisposedException" /> rather than a native crash. That
-///         is the whole reason to use this instead of binding
-///         <c>dca_engine_dsp_*</c> yourself against
-///         <c>JuceAudioEngine.NativeHandle</c>, which is unpinned.
+///         is why the raw engine handle is not public: this type is the only way
+///         in from outside the assembly.
 ///     </para>
 /// </summary>
 public sealed partial class JuceDspChain
@@ -1010,9 +1009,9 @@ public sealed partial class JuceDspChain
     ///     <para>
     ///         <see cref="JuceDspNode.Meter" /> cannot make that distinction: it
     ///         is a property and returns four zeros for both cases, which is
-    ///         exactly the ambiguity that made callers bind
-    ///         <see cref="JuceDspMeters" /> against a raw, UNPINNED engine handle
-    ///         to ask <see cref="JuceDspMeters.IsEnabled" /> alongside it. Here
+    ///         exactly the ambiguity that once made callers use the raw-handle
+    ///         meter calls against an UNPINNED engine handle to ask whether
+    ///         metering was on alongside it. Here
     ///         both questions are answered under ONE pin of the engine handle, so
     ///         the answer cannot change between them and a poll racing a dispose
     ///         is a <c>false</c>, not a read through freed memory.

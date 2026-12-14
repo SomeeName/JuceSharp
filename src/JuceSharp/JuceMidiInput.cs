@@ -157,6 +157,7 @@ public sealed class JuceMidiInput : IDisposable, INativeChild, IJuceMidiInput
     /// <summary>List names of all available MIDI input devices.</summary>
     public static IReadOnlyList<string> Enumerate()
     {
+        NativeAbi.EnsureVerified();
         JuceAudioEngine.Check(NativeMethods.MidiInputEnumerate(null, 0, out var size, out var count),
             "midi_input_enumerate_size");
         if (count <= 0 || size <= 0) return Array.Empty<string>();

@@ -97,6 +97,30 @@ public sealed class JuceAudioSource : IDisposable, INativeChild, IJuceAudioSourc
         }
     }
 
+    /// <summary>
+    /// The time stretcher's own processing delay (<c>dca_source_get_stretcher_latency_samples</c>),
+    /// in output samples at the device's sample rate, counted at the tempo the stretcher ran at
+    /// when it reported them: times that tempo and divided by the device rate, it is the song time
+    /// still inside the stretcher (its input buffer and analysis window), on top of the ready
+    /// output <see cref="AudiblePosition"/> already takes off. 0 while the
+    /// source plays at normal speed and pitch (the stretcher is bypassed then). A source in the
+    /// stem group reports the shared group stretcher's delay. Safe to poll from a timer thread.
+    /// </summary>
+    public int StretcherLatencySamples
+    {
+        get
+        {
+            var h = Acquire();
+            try
+            {
+                JuceAudioEngine.Check(NativeMethods.SourceGetStretcherLatencySamples(h, out var samples),
+                    "source_get_stretcher_latency_samples");
+                return samples;
+            }
+            finally { Release(); }
+        }
+    }
+
     /// <summary>Total playing time of the loaded file (<c>dca_source_get_length</c>),
     /// unaffected by the tempo stretch. <see cref="TimeSpan.Zero"/> when nothing is
     /// loaded.</summary>

@@ -119,7 +119,7 @@ internal static class NativeMethods
     ///         The v19 pair is seat 0's bridge.
     ///     </para>
     /// </summary>
-    internal const uint   ExpectedAbiVersion = 53;
+    internal const uint   ExpectedAbiVersion = 54;
 
     /// <summary>Mirrors <c>DCA_MAX_PLAYERS</c>: how many independent live-input
     /// rigs (seats) the native engine hosts. Each has its own DSP chain, VST3
@@ -1069,6 +1069,10 @@ internal static class NativeMethods
 
     [DllImport(LibName, EntryPoint = "dca_source_get_audible_position_seconds", CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus SourceGetAudiblePosition(nint source, out double seconds);
+
+    // ABI v54: the time stretcher's own latency, in output samples at the device rate.
+    [DllImport(LibName, EntryPoint = "dca_source_get_stretcher_latency_samples", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern DcaStatus SourceGetStretcherLatencySamples(nint source, out int samples);
 
     [DllImport(LibName, EntryPoint = "dca_plugin_save_state", CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus PluginSaveState(nint plugin,

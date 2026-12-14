@@ -132,12 +132,14 @@ public sealed class NativeCallbackGuardLintTests
         // AudioEngine.cpp: start() and reopenDevice() (the belt-and-braces "did a
         // device actually open" check, on the message thread that just opened
         // it), showAsioControlPanel (which needs the DEVICE, and is marshalled —
-        // see the next assertion) and channelNames (the device's own names, read
-        // inside a callSync).
+        // see the next assertion), channelNames (the device's own names, read
+        // inside a callSync) and checkDeviceSilence (the replug silence watch:
+        // it runs from a message-thread timer and needs the device object to see
+        // whether it is still open and playing; #1340).
         var inEngine = Regex.Matches(engine, @"getCurrentAudioDevice\s*\(").Count;
-        Assert.True(inEngine == 4,
-            $"{EngineCpp} reads the raw device pointer at {inEngine} sites; four are sanctioned "
-            + "(start()'s and reopenDevice()'s open checks, showAsioControlPanel and channelNames). Every other reader takes "
+        Assert.True(inEngine == 5,
+            $"{EngineCpp} reads the raw device pointer at {inEngine} sites; five are sanctioned "
+            + "(start()'s and reopenDevice()'s open checks, showAsioControlPanel, channelNames and checkDeviceSilence). Every other reader takes "
             + "deviceSnapshot(), because setAudioDeviceSetup DELETES what this returns.");
         var names = StripComments(DefinitionBodyOf(File.ReadAllText(FindRepoFile(AbiCpp)), "dca_engine_get_channel_names"));
         Assert.Contains("callSync", names, StringComparison.Ordinal);

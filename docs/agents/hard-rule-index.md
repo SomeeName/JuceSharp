@@ -47,6 +47,12 @@ One entry per invariant / ABI wave. Read the entry for the area you touch; each 
   renders a two-wide bus into preallocated buffers and writes `(L + R) / 2`.
   `AbiV49Tests`, `RtMonoOutputFoldsLAndRWithoutAllocating`. → `native-engine-abi.md`
 
+- **ABI v54: stretcher latency:** `dca_source_get_stretcher_latency_samples` is
+  the audio still inside Rubber Band (output samples), on top of the read-ahead
+  the audible position already takes off; 0 on the unity pass-through. The host
+  subtracts it at the rate the audio was made at.
+  `AbiV54Tests`, `RtStretcherLatencyMatchesTheHeardSong*`. → `native-engine-abi.md`
+
 - **ABI v53: click levels per group:** `dca_engine_set_click_gain` sets the
   metronome (types 0, 1) or clap (type 2) level, lock-free; a new engine starts
   at 1.0, so the host replays it. `AbiV53Tests`, `RtClickGroupGainsAreSeparate`.

@@ -4,6 +4,7 @@
 
 #include "dotcharter_audio.h"
 #include "AudioEngine.h"
+#include "EngineAudioFormats.h"
 #include "MidiOutputDevice.h"
 #include "RubberBandAudioSource.h"
 #include "StemSeparator.h"
@@ -358,6 +359,17 @@ struct Plugin
     std::atomic<void*>                            editorClosedUser{nullptr};
 };
 
+// juce::Logger -> emitLog. JUCE's ASIO code prefixes its lines with "ASIO: ".
+// Some of them (a reset request) come from the driver's own thread.
+struct JuceLogForwarder final : public juce::Logger
+{
+    void logMessage(const juce::String& message) override
+    {
+        const auto level = message.startsWith("ASIO:") ? DCA_LOG_INFO : DCA_LOG_DEBUG;
+        emitLog(level, ("[juce] " + message).toRawUTF8());
+    }
+};
+
 // ---------------------------------------------------------------------------
 // JuceHost: a dedicated thread that owns the JUCE MessageManager. All VST3
 // hosting work (loading, parameter ops, editor windows) must happen on the
@@ -425,6 +437,32 @@ public:
             });
     }
 
+    // Like callSync, but waits at most `deadline` (DotCharter #1340): see
+    // dcsync::callBounded. `f` is copied into the posted job, so capture by
+    // VALUE. `busy` must be a static: a job that outlives its caller clears it.
+    // On the message thread itself there is nothing to wait for and `f` runs
+    // inline.
+    template <class F>
+    auto callBounded(F f, std::chrono::milliseconds deadline, std::atomic<bool>& busy)
+        -> dcsync::BoundedResult<std::invoke_result_t<F&>>
+    {
+        ensureStarted();
+
+        if (juce::MessageManager::existsAndIsCurrentThread())
+        {
+            dcsync::BoundedResult<std::invoke_result_t<F&>> out;
+            out.outcome = dcsync::BoundedOutcome::Ran;
+            out.value.emplace(f());
+            return out;
+        }
+
+        return dcsync::callBounded(std::move(f), [](std::function<void()> job)
+        {
+            if (! juce::MessageManager::callAsync(std::move(job)))
+                throw std::runtime_error("callAsync failed");
+        }, deadline, busy);
+    }
+
 private:
     JuceHost()  = default;
     ~JuceHost() = default; // intentionally never destroyed - leaks on DLL unload.
@@ -436,6 +474,11 @@ private:
         // (which currently never happens; the host outlives the DLL).
         juce::ScopedJuceInitialiser_GUI juce;
         vst3_ = std::make_unique<juce::VST3PluginFormat>();
+
+        // DotCharter #1340: JUCE's own log lines - above all the ASIO driver
+        // steps, which JUCE_ASIO_DEBUGGING turns on - go to the engine log.
+        // Leaked with the host, like everything else here.
+        juce::Logger::setCurrentLogger(new JuceLogForwarder());
 
         ready_.signal();
 
@@ -1291,6 +1334,12 @@ DCA_API dca_status DCA_CALL dca_engine_reconfigure(
     return DCA_OK;
 }
 
+// DotCharter #1340: how long dca_engine_reopen_device waits for the message
+// thread. Under the managed side's own 15 s, so the export answers first and
+// its log says why. g_reopenBusy is set while a reopen job is outstanding.
+static constexpr int     kReopenDeadlineMs = 10000;
+static std::atomic<bool> g_reopenBusy { false };
+
 // ABI v52 (DotCharter #1055): reopen the current device in place after a
 // replug. The work is AudioEngine::reopenDevice; this wrapper adds the lifecycle
 // lock, the message-thread hop and the status mapping.
@@ -1308,15 +1357,48 @@ DCA_API dca_status DCA_CALL dca_engine_reopen_device(dca_engine_t handle)
         return DCA_ERR_DEVICE;
     }
 
-    juce::String err;
-    bool wrongDevice = false;
-    JuceHost::instance().callSync([&]
+    // DotCharter #1340: a bounded wait, not callSync. On a replug the ASIO
+    // driver can hang inside its own init on the message thread, and an
+    // unbounded wait here then never returned. The job captures only `e`
+    // and returns its result by value, so giving up early leaves nothing
+    // dangling; dca_engine_destroy's own message-thread job queues behind
+    // this one, so `e` outlives it.
+    struct ReopenResult { juce::String err; bool wrongDevice = false; };
+    const auto t0 = juce::Time::getMillisecondCounterHiRes();
+    const auto call = JuceHost::instance().callBounded([e]
     {
-        try { err = e->impl.reopenDevice(&wrongDevice); }
-        catch (const std::exception& ex) { err = juce::String("reopen threw: ") + ex.what(); }
-        catch (...)                      { err = "reopen threw an unknown exception"; }
-    });
+        ReopenResult r;
+        try { r.err = e->impl.reopenDevice(&r.wrongDevice); }
+        catch (const std::exception& ex) { r.err = juce::String("reopen threw: ") + ex.what(); }
+        catch (...)                      { r.err = "reopen threw an unknown exception"; }
+        return r;
+    }, std::chrono::milliseconds(kReopenDeadlineMs), g_reopenBusy);
+    const auto waitedMs = (int) (juce::Time::getMillisecondCounterHiRes() - t0);
 
+    switch (call.outcome)
+    {
+        case dcsync::BoundedOutcome::Ran: break;
+        case dcsync::BoundedOutcome::Busy:
+            emitLog(DCA_LOG_ERROR, "dca_engine_reopen_device refused: an earlier reopen is still stuck "
+                                   "on the audio message thread (the driver has not returned)");
+            return DCA_ERR_DEVICE;
+        case dcsync::BoundedOutcome::NotPosted:
+            emitLog(DCA_LOG_ERROR, "dca_engine_reopen_device: could not post the reopen to the message thread");
+            return DCA_ERR_DEVICE;
+        case dcsync::BoundedOutcome::TimedOut:
+            emitLog(DCA_LOG_ERROR, (juce::String("dca_engine_reopen_device: gave up after ") + juce::String(waitedMs)
+                + " ms. " + (call.startedMsAgo < 0
+                    ? juce::String("The reopen never started: the message thread is still busy with an "
+                                   "earlier job, most likely a driver call that does not return. It will "
+                                   "be skipped when it finally runs.")
+                    : juce::String("The reopen started ") + juce::String((int) call.startedMsAgo)
+                      + " ms ago and is still inside the driver (see the [reopen] steps above)."))
+                .toRawUTF8());
+            return DCA_ERR_DEVICE;
+    }
+
+    const auto& err         = call.value->err;
+    const bool  wrongDevice = call.value->wrongDevice;
     if (err.isNotEmpty())
     {
         emitLog(DCA_LOG_ERROR, (juce::String("dca_engine_reopen_device: ") + err).toRawUTF8());
@@ -3550,8 +3632,7 @@ DCA_API dca_status DCA_CALL dca_decode_audio_file(const char* path,
     try
     {
         juce::AudioFormatManager fm;
-        fm.registerBasicFormats();
-        fm.registerFormat(new dcwem::WemAudioFormat(), false);   // v42
+        dcformats::registerEngineFormats(fm);   // .wem since v42
         std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(file));
         if (!reader) return DCA_ERR_DECODE;
 
@@ -4690,6 +4771,18 @@ DCA_API dca_status DCA_CALL dca_source_get_audible_position_seconds(dca_source_t
     return DCA_OK;
 }
 
+// ABI v54: a published atomic, no lock and nothing that throws (a hot poll
+// getter, so no guard — see AbiExceptionGuardLintTests).
+DCA_API dca_status DCA_CALL dca_source_get_stretcher_latency_samples(dca_source_t s, int32_t* out_samples)
+{
+    if (!out_samples) return DCA_ERR_INVALID_ARG;
+    *out_samples = 0;
+    auto* src = reinterpret_cast<Source*>(s);
+    if (!src || !src->transport) return DCA_ERR_INVALID_ARG;
+    *out_samples = (int32_t) src->transport->getStretcherLatencySamples();
+    return DCA_OK;
+}
+
 // =========================================================================
 // ABI v4 additions
 // =========================================================================
@@ -5129,7 +5222,7 @@ DCA_API dca_status DCA_CALL dca_render_to_wav(const char* srcPath,
         if (! src.existsAsFile()) return DCA_ERR_INVALID_ARG;
 
         juce::AudioFormatManager fm;
-        fm.registerBasicFormats();
+        dcformats::registerEngineFormats(fm, /*wem*/ false);
         std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(src));
         if (reader == nullptr) return DCA_ERR_DECODE;
 

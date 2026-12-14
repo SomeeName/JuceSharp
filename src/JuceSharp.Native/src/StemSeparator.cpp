@@ -16,6 +16,7 @@
 
 #include "StemSeparator.h"
 #include "DeviceRateWav.h"
+#include "EngineAudioFormats.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -58,7 +59,7 @@ namespace
 
     juce::AudioBuffer<float> load_and_resample(const std::string& path)
     {
-        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        juce::AudioFormatManager fm; dcformats::registerEngineFormats(fm, /*wem*/ false);
         auto file = juce::File(juce::String::fromUTF8(path.c_str()));
         std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(file));
         if (!reader) return {};

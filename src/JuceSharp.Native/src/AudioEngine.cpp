@@ -1,4 +1,5 @@
 #include "AudioEngine.h"
+#include "EngineAudioFormats.h"
 #include "NullAudioIODevice.h"
 #include "Utf8Truncate.h"
 #include "RubberBandAudioSource.h"
@@ -192,10 +193,10 @@ AudioEngine::AudioEngine()
         dropTuneMaxLagMs_    [(size_t) p].store(20.0f, std::memory_order_relaxed);
     }
 
-    formatManager_.registerBasicFormats();
     // ABI v42 (#426): a Rocksmith .wem opens like any other file, decoded
-    // natively on the load thread (src/wem/).
-    formatManager_.registerFormat(new dcwem::WemAudioFormat(), false);
+    // natively on the load thread (src/wem/). An MP3 starts where its audio
+    // starts (#1503, EngineAudioFormats.h).
+    dcformats::registerEngineFormats(formatManager_);
     readThread_.startThread();
     player_.setSource(&mixer_);
 }
@@ -436,6 +437,11 @@ juce::String AudioEngine::start(const dca_engine_config& cfg)
     // mirror. Everything else the master bus owns is replayed by
     // prepareMasterBus; the mirror is the one piece that lives outside it.
     restoreMirrorAfterStart();
+
+    // DotCharter #1340. Timers need the message thread, which is where every
+    // export runs start(); anywhere else (none today) the watch stays off.
+    if (juce::MessageManager::existsAndIsCurrentThread())
+        silenceTimer_.startTimer(kSilenceTickMs);
     return {};
 }
 
@@ -1230,7 +1236,10 @@ juce::String AudioEngine::showAsioControlPanel ([[maybe_unused]] void* parentWin
         return "No audio device is currently open.";
     if (! dev->hasControlPanel())
         return "Active audio device does not expose a control panel.";
-    if (! dev->showControlPanel())
+    controlPanelOpen_.store(true);
+    const bool shown = dev->showControlPanel();
+    controlPanelOpen_.store(false);
+    if (! shown)
         return "Audio device declined to open its control panel.";
     return {};
    #else
@@ -1243,6 +1252,8 @@ void AudioEngine::stop()
 {
     if (!started_.exchange(false)) return;
     stoppedAfterStart_ = true;   // start() refuses from now on (#27)
+    if (juce::MessageManager::existsAndIsCurrentThread())
+        silenceTimer_.stopTimer();
 
     mirror_.close();
     deviceManager_.removeAudioCallback(&callback_);
@@ -1314,6 +1325,18 @@ juce::String AudioEngine::reopenDevice(bool* outWrongDevice)
              + "', not '" + requestedTypeName_ + "' as last asked for.";
     const auto setup = *requestedSetup_;
 
+    // DotCharter #1340: a log line before and after every driver call, with
+    // the time it took, so a reopen that hangs inside the driver shows WHICH
+    // call never returned (the last "begin" without its "done").
+    const double t0 = juce::Time::getMillisecondCounterHiRes();
+    auto step = [t0](const juce::String& what)
+    {
+        engineLog(kLogInfo, "[reopen] " + what + " (+"
+                            + juce::String((int) (juce::Time::getMillisecondCounterHiRes() - t0)) + " ms)");
+    };
+    step("begin: driver '" + requestedTypeName_ + "', output '" + setup.outputDeviceName
+         + "', input '" + setup.inputDeviceName + "'; closing the current device");
+
     // Close first. While JUCE still holds the dead device object,
     // setAudioDeviceSetup sees an unchanged setup and returns without doing
     // anything, which is why dca_engine_reconfigure cannot recover a replug.
@@ -1321,15 +1344,18 @@ juce::String AudioEngine::reopenDevice(bool* outWrongDevice)
     // calls audioDeviceAboutToStart on it (re-preparing the bus, the limiter
     // and every attached plugin for the new rate and block size).
     dm.closeAudioDevice();
+    step("closed; rescanning devices");
 
     // Rescan so the driver type sees the device that came back. For ASIO this
     // also means createDevice below loads the driver again from scratch.
     try { type->scanForDevices(); } catch (...) {}
+    step("rescanned; opening the device (driver load and init)");
 
     juce::String err;
     try { err = dm.setAudioDeviceSetup(setup, true); }
     catch (const std::exception& ex) { err = juce::String("reopen threw: ") + ex.what(); }
     catch (...)                      { err = "reopen threw an unknown exception"; }
+    step(err.isEmpty() ? juce::String("open returned") : "open failed: " + err);
 
     if (err.isEmpty() && dm.getCurrentAudioDevice() == nullptr)
         err = "reopen left no audio device open.";
@@ -1338,6 +1364,7 @@ juce::String AudioEngine::reopenDevice(bool* outWrongDevice)
         // Leave the device closed rather than half open; the remembered setup
         // stays for the next try.
         dm.closeAudioDevice();
+        step("closed again after the failed open");
         return err;
     }
 
@@ -1359,8 +1386,10 @@ juce::String AudioEngine::reopenDevice(bool* outWrongDevice)
     // that cannot come back is logged and never fails the reopen.
     if (requestedMirrorDevice_.isNotEmpty())
     {
+        step("reopening the mirror device");
         mirror_.close();
         restoreMirrorAfterStart();
+        step("mirror done");
     }
 
     const auto snap = deviceSnapshot();
@@ -1368,6 +1397,48 @@ juce::String AudioEngine::reopenDevice(bool* outWrongDevice)
                         + juce::String(snap.sampleRate) + " Hz, "
                         + juce::String(snap.blockFrames) + " frames");
     return {};
+}
+
+void AudioEngine::checkDeviceSilence()
+{
+    if (! started_.load()) return;
+
+    auto& dm = deviceManager_;
+    auto* dev = dm.getCurrentAudioDevice();
+    DeviceSilenceWatch::Sample s;
+    s.device    = dev;
+    s.callbacks = callbackCount_.load(std::memory_order_relaxed);
+    s.nowMs     = juce::Time::getMillisecondCounterHiRes();
+    if (dev != nullptr)
+    {
+        const double sr = dev->getCurrentSampleRate();
+        s.blockMs  = sr > 0.0 ? 1000.0 * dev->getCurrentBufferSizeSamples() / sr : 0.0;
+        s.eligible = dm.getCurrentAudioDeviceType() == "ASIO"
+                  && dev->isOpen() && dev->isPlaying()
+                  && ! controlPanelOpen_.load();
+    }
+    if (! silenceWatch_.tick(s)) return;
+
+    // An offline render or a device operation holds the lock: leave the device
+    // alone this time. The watch is disarmed, so it fires again only after the
+    // callbacks have run and stopped again.
+    DeviceLifecycleLock lifecycle(*this);
+    if (! lifecycle.held())
+    {
+        engineLog(kLogWarn, "[watch] the ASIO callbacks stopped, but a device operation is running; "
+                            "leaving the device to it");
+        return;
+    }
+
+    const double t0 = juce::Time::getMillisecondCounterHiRes();
+    engineLog(kLogWarn, "[watch] the ASIO callbacks of '" + dev->getName() + "' stopped "
+                        + juce::String((int) silenceWatch_.silentMs(s.nowMs))
+                        + " ms ago (device unplugged or driver reset). Closing the device now, so the "
+                          "driver's reset does not reload a driver whose hardware is gone on the "
+                          "message thread. The app's reopen opens it fresh.");
+    dm.closeAudioDevice();
+    engineLog(kLogInfo, "[watch] device closed (+"
+                        + juce::String((int) (juce::Time::getMillisecondCounterHiRes() - t0)) + " ms)");
 }
 
 void AudioEngine::resetXrunStats() noexcept
@@ -1780,8 +1851,7 @@ int AudioEngine::generateWaveform(const juce::File& file,
     if (!file.existsAsFile() || blockMs <= 0.0) return 0;
 
     juce::AudioFormatManager fmt;
-    fmt.registerBasicFormats();
-    fmt.registerFormat(new dcwem::WemAudioFormat(), false);
+    dcformats::registerEngineFormats(fmt);
     std::unique_ptr<juce::AudioFormatReader> reader(fmt.createReaderFor(file));
     if (reader == nullptr || reader->sampleRate <= 0.0) return 0;
 
@@ -1799,8 +1869,7 @@ int AudioEngine::generateWaveformFromMemory(const void* data,
     if (data == nullptr || dataSize == 0 || blockMs <= 0.0) return 0;
 
     juce::AudioFormatManager fmt;
-    fmt.registerBasicFormats();
-    fmt.registerFormat(new dcwem::WemAudioFormat(), false);
+    dcformats::registerEngineFormats(fmt);
     // keepInternalCopy=false: the managed caller pins its byte[] for the
     // duration of the call, so the stream reads the caller's memory directly.
     auto stream = std::make_unique<juce::MemoryInputStream>(data, dataSize, false);
@@ -1846,6 +1915,7 @@ void AudioEngine::removeSource(TransportSource* s)
                 stemGroupStretcher_->releaseResources();
                 stemGroupStretcher_.reset();
                 stemGroupReadAhead_.store(0, std::memory_order_release);
+                stemGroupLatency_.store(0, std::memory_order_release);
                 stemPositionable_.reset();
                 stemSubMixer_.reset();
             }
@@ -1893,8 +1963,9 @@ void AudioEngine::setSourceStemGrouped(TransportSource* s, bool grouped)
             const double sr  = deviceSr_    > 0 ? deviceSr_    : 44100.0;
             stemGroupStretcher_->prepareToPlay(blk, sr);
             // Its read-ahead also lands in stemGroupReadAhead_, which a grouped
-            // source's audible position (and the song clock) reads lock-free.
-            stemGroupStretcher_->setReadAheadMirror(&stemGroupReadAhead_);
+            // source's audible position (and the song clock) reads lock-free,
+            // and its latency in stemGroupLatency_ (ABI v54).
+            stemGroupStretcher_->setReadAheadMirror(&stemGroupReadAhead_, &stemGroupLatency_);
 
             std::lock_guard<std::mutex> srcLock(sourcesMutex_);
             mixer_.addInputSource(stemGroupStretcher_.get(), false);
@@ -1936,6 +2007,7 @@ void AudioEngine::setSourceStemGrouped(TransportSource* s, bool grouped)
             stemGroupStretcher_->releaseResources();
             stemGroupStretcher_.reset();
             stemGroupReadAhead_.store(0, std::memory_order_release);
+            stemGroupLatency_.store(0, std::memory_order_release);
             stemPositionable_.reset();
             stemSubMixer_.reset();
         }
@@ -2453,8 +2525,7 @@ void convertFileForDevice(const juce::File& src, const juce::File& dst,
     out = DeviceRateConversion{};
 
     juce::AudioFormatManager fm;
-    fm.registerBasicFormats();
-    fm.registerFormat(new dcwem::WemAudioFormat(), false);
+    dcformats::registerEngineFormats(fm);
     std::unique_ptr<juce::AudioFormatReader> reader(fm.createReaderFor(src));
     if (reader == nullptr)
     {
@@ -2777,6 +2848,14 @@ double TransportSource::getAudiblePositionSeconds() const
     return adj > 0.0 ? adj : 0.0;
 }
 
+int TransportSource::getStretcherLatencySamples() const noexcept
+{
+    // A grouped stem plays through the shared stem-group stretcher, like
+    // getAudiblePositionSeconds above.
+    if (stretcherBypassed_.load(std::memory_order_relaxed)) return engine_.stemGroupLatencyRt();
+    return stretcher_ ? stretcher_->getLatencyOutputSamples() : 0;
+}
+
 double TransportSource::getLengthSeconds() const
 {
     return transport_ ? transport_->getLengthInSeconds() : 0.0;
@@ -2796,9 +2875,29 @@ void TransportSource::readSongClockRt(double& position, bool& playing, uint32_t&
     position = getAudiblePositionSeconds();
     playing  = transport_ != nullptr && transport_->isPlaying();
     tempo    = 1.0;
-    if (stretcherBypassed_.load(std::memory_order_relaxed)) tempo = (double) engine_.stemGroupTempo();
-    else if (stretcher_)    tempo = (double) stretcher_->currentTempoFactor();
+    double devSr = 0.0;
+    if (stretcherBypassed_.load(std::memory_order_relaxed))
+    {
+        tempo = (double) engine_.stemGroupTempo();
+        devSr = engine_.currentSampleRate();
+    }
+    else if (stretcher_)
+    {
+        tempo = (double) stretcher_->currentTempoFactor();
+        devSr = stretcher_->currentDeviceSampleRate();
+    }
     if (! (tempo > 0.0)) tempo = 1.0;
+
+    // DotCharter #1242: the chart voice follows the song as it is HEARD, so
+    // also take off the song still inside the stretcher (its own latency, in
+    // output samples at the device rate; times the tempo that is song time).
+    // The host does the same for the editor playhead, click and MIDI preview.
+    const int latency = getStretcherLatencySamples();
+    if (latency > 0 && devSr > 0.0)
+    {
+        position -= (static_cast<double>(latency) / devSr) * tempo;
+        if (position < 0.0) position = 0.0;
+    }
 }
 
 void TransportSource::setVolume(float g)

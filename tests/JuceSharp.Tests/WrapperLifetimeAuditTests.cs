@@ -322,7 +322,7 @@ public sealed class WrapperLifetimeAuditTests : IDisposable
     ///     a PASSING <see cref="JuceAudioPlugin" /> unit test kill the whole test
     ///     host hundreds of tests later. <see cref="JuceAudioPlugin" /> got the fix;
     ///     the engine and the MIDI input did not, and both have throwing ctors
-    ///     (<c>Validate</c>, <c>VerifyAbi</c>, <c>engine_create</c>,
+    ///     (<c>Validate</c>, <c>NativeAbi.EnsureVerified</c>, <c>engine_create</c>,
     ///     <c>midi_input_open</c>).
     /// </summary>
     [Theory]

@@ -225,7 +225,10 @@ extern "C" {
 // v53: separate levels for the metronome and the clap (DotCharter #1064):
 // dca_engine_set_click_gain / dca_engine_get_click_gain and the DCA_CLICK_GROUP_*
 // values. Two additive exports; no struct or signature changed.
-#define DCA_ABI_VERSION 53
+// v54: the time stretcher's own latency (DotCharter #1239):
+// dca_source_get_stretcher_latency_samples. One additive export; no struct or
+// signature changed.
+#define DCA_ABI_VERSION 54
 
 // ---- Per-player live-input rigs (ABI v28) ---------------------------------
 // The engine hosts DCA_MAX_PLAYERS independent live-input rigs ("seats"). Each
@@ -2272,6 +2275,21 @@ DCA_API dca_status DCA_CALL dca_engine_get_remote_bridge_stats(
 // buffered inside the RubberBand tempo stretcher (which would otherwise make
 // the reported position drift ahead of what's heard whenever tempo != 1.0).
 DCA_API dca_status DCA_CALL dca_source_get_audible_position_seconds(dca_source_t source, double* out_seconds);
+
+// ABI v54 (DotCharter #1239): the tempo stretcher's OWN processing latency, in
+// output samples at the device's sample rate, counted at the tempo the
+// stretcher ran at in the block that published it: times that tempo / device
+// rate it is the song time still inside Rubber Band (its input buffer and
+// analysis window), on top of the ready output the audible position above
+// already took off. A host that wants the song being heard subtracts it, as
+// song time at that tempo, along with the device's output latency. Counted
+// from what went in and what came out, so it stays right through a speed
+// change. 0 while the source plays at normal speed and pitch (the
+// stretcher is bypassed then) and before any audio was pulled. A source in the
+// stem group reports the shared group stretcher's latency. Any thread, lock-free
+// (the value the audio thread last published). NULL source or out-pointer ->
+// DCA_ERR_INVALID_ARG, with *out_samples zeroed when it is not NULL.
+DCA_API dca_status DCA_CALL dca_source_get_stretcher_latency_samples(dca_source_t source, int32_t* out_samples);
 
 // ---- VST3 plugin parameters (ABI v4) -------------------------------------
 // Hosted parameter accessors. Use the two-call pattern for the info string.

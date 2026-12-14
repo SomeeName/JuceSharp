@@ -56,6 +56,7 @@ public static class JuceDeviceCatalog
         // single host without opening any device. No probe engines, no audio
         // I/O — completes in milliseconds even when an ASIO driver fails to
         // open its hardware.
+        Interop.NativeAbi.EnsureVerified();
         var nativeTypes = EnumerateNativeHostTypes();
         var result = new List<JuceAudioHost>();
         foreach (var (driver, typeName, _) in s_known)

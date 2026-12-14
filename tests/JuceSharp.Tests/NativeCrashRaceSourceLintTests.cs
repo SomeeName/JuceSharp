@@ -47,13 +47,27 @@ public sealed class NativeCrashRaceSourceLintTests
         }
 
         Assert.NotEmpty(lockedHelpers); // applyRatiosLocked — the lint must have seen it
-        foreach (var helper in lockedHelpers)
-        foreach (Match call in Regex.Matches(cpp, @"(?<!::)\b" + Regex.Escape(helper) + @"\s*\("))
+
+        // A `*Locked` helper may call another one: the caller runs under the mutex
+        // too, as long as ITS callers take it. So such a caller joins the list and
+        // its own callers are checked in turn.
+        var pending = new Queue<string>(lockedHelpers);
+        while (pending.Count > 0)
         {
-            var (caller, fn) = EnclosingFunction(cpp, call.Index);
-            if (caller == helper) continue; // its own definition head
-            Assert.True(fn.Contains("stretcherMutex_", StringComparison.Ordinal),
-                $"{helper}() is called from {caller}, which does not take stretcherMutex_");
+            var helper = pending.Dequeue();
+            foreach (Match call in Regex.Matches(cpp, @"(?<!::)\b" + Regex.Escape(helper) + @"\s*\("))
+            {
+                var (caller, fn) = EnclosingFunction(cpp, call.Index);
+                if (caller == helper) continue; // its own definition head
+                if (caller.EndsWith("Locked", StringComparison.Ordinal))
+                {
+                    if (lockedHelpers.Add(caller)) pending.Enqueue(caller);
+                    continue;
+                }
+
+                Assert.True(fn.Contains("stretcherMutex_", StringComparison.Ordinal),
+                    $"{helper}() is called from {caller}, which does not take stretcherMutex_");
+            }
         }
     }
 

@@ -89,12 +89,26 @@ public sealed partial class JuceAudioEngine : IDisposable
     private readonly object _childrenGate = new();
     private List<(WeakReference<IDisposable> Child, NativeDestruction Destruction)>? _children = new();
 
+    private static long _lastInstanceId;
+
     /// <summary>The opaque native <c>dca_engine*</c> handle, or
-    /// <see cref="nint.Zero"/> before create / after dispose. Exposed so the
-    /// in-house DSP tone-rig control surface (0.16, <c>dca_engine_dsp_*</c>) can
-    /// address this engine's chain. Do not dereference on the managed side.
-    /// Unpinned: the caller must guarantee this engine outlives the use.</summary>
-    public nint NativeHandle => _owner?.TryPeek() ?? nint.Zero;
+    /// <see cref="nint.Zero"/> before create / after dispose. INTERNAL on purpose:
+    /// it is unpinned, so a caller holding it can race a dispose into freed
+    /// native memory. Code outside this assembly goes through
+    /// <see cref="GetDspChain"/> (every call pinned) and identifies an engine
+    /// by <see cref="InstanceId"/>.</summary>
+    internal nint NativeHandle => _owner?.TryPeek() ?? nint.Zero;
+
+    /// <summary>A number unique to this engine object within the process, never
+    /// 0 and never reused. It does not change over the engine's life, so a host
+    /// can use it to tell "the same engine again" from "a new engine" (a new
+    /// engine is a new, empty native chain).</summary>
+    public long InstanceId { get; } = Interlocked.Increment(ref _lastInstanceId);
+
+    /// <summary>True while the native engine exists: false once
+    /// <see cref="Dispose()"/> has started. A snapshot; a dispose on another
+    /// thread can end it right after it returns true.</summary>
+    public bool IsAlive => NativeHandle != nint.Zero;
 
     /// <summary>
     /// Validate <paramref name="config"/>, check the loaded <c>juce_sharp.dll</c>'s
@@ -119,7 +133,7 @@ public sealed partial class JuceAudioEngine : IDisposable
         // process-wide FailFast rather than a catchable error — the shape that
         // made a PASSING JuceAudioPlugin unit test kill the whole test host
         // hundreds of tests later, which is why that ctor already does this and
-        // this one did not. Validate(), VerifyAbi() and engine_create can all
+        // this one did not. Validate(), NativeAbi.EnsureVerified() and engine_create can all
         // throw, and none of them leaves the finalizer anything to do.
         try
         {
@@ -130,7 +144,7 @@ public sealed partial class JuceAudioEngine : IDisposable
                 ? JuceConsoleLogger.Instance
                 : NullLogger.Instance);
 
-            VerifyAbi();
+            NativeAbi.EnsureVerified();
 
             RegisterForNativeLog(this);
 
@@ -368,7 +382,7 @@ public sealed partial class JuceAudioEngine : IDisposable
             try
             {
                 // No EntryPointNotFoundException catch here, and there must not
-                // be one: VerifyAbi compares DCA_ABI_VERSION for EQUALITY at
+                // be one: NativeAbi.EnsureVerified compares DCA_ABI_VERSION for EQUALITY at
                 // open, so a DLL old enough to be missing this export cannot
                 // open an engine to call it on. A catch that cannot fire reads
                 // as graceful degradation on older runtimes — there is no such
@@ -1627,9 +1641,9 @@ public sealed partial class JuceAudioEngine : IDisposable
     ///     </para>
     ///     <para>
     ///         Every call on the returned chain pins this engine's handle for its
-    ///         duration. That is the difference between this and binding
-    ///         <c>dca_engine_dsp_*</c> against <see cref="NativeHandle" /> yourself,
-    ///         which is unpinned: a rig call racing a device change surfaces as a
+    ///         duration (it takes the handle through the engine's
+    ///         <c>NativeHandleOwner</c>, which the engine's dispose waits for),
+    ///         so a rig call racing a device change surfaces as a
     ///         caught <see cref="ObjectDisposedException" /> rather than a native
     ///         crash.
     ///     </para>
@@ -2601,13 +2615,6 @@ public sealed partial class JuceAudioEngine : IDisposable
             // Last line of defence — must never propagate back to native.
             Debug.WriteLine($"[JuceAudioEngine] OnNativeLog crashed: {ex}");
         }
-    }
-
-    private static void VerifyAbi()
-    {
-        var actual = NativeMethods.AbiVersion();
-        if (actual != NativeMethods.ExpectedAbiVersion)
-            throw new JuceAbiMismatchException(NativeMethods.ExpectedAbiVersion, actual);
     }
 
     internal static void Check(NativeMethods.DcaStatus status, string op)

@@ -91,6 +91,9 @@ public sealed class NullHandleRejectionTests
         // these two now agree with them.
         Assert.Equal(NativeMethods.DcaStatus.InvalidArg,
             NativeMethods.SourceGetAudiblePosition(nint.Zero, out _));
+        Assert.Equal(NativeMethods.DcaStatus.InvalidArg,
+            NativeMethods.SourceGetStretcherLatencySamples(nint.Zero, out var latency));
+        Assert.Equal(0, latency);
         Assert.Equal(NativeMethods.DcaStatus.InvalidArg, NativeMethods.SourcePlay(nint.Zero));
     }
 

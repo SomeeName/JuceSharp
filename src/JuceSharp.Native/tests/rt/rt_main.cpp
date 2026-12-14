@@ -17,6 +17,7 @@
 #include "NullAudioIODevice.h"
 #include "SeqlockClock.h"
 #include "SyncCall.h"
+#include "DeviceSilenceWatch.h"
 #include "MidiOutputDevice.h"
 #include "dsp/DspModuleFactory.h"
 #include "dsp/Retirement.h"
@@ -94,8 +95,10 @@
 #include <cstdlib>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <limits>
 #include <map>
@@ -14301,6 +14304,188 @@ void scenarioSyncCallRethrowsOnTheCaller()
     endScenario();
 }
 
+/// A one-thread job queue standing in for the JUCE message thread, for
+/// dcsync::callBounded: post() queues and returns at once, like callAsync.
+struct FakeMessageThread
+{
+    std::mutex                         m;
+    std::condition_variable            cv;
+    std::deque<std::function<void()>>  jobs;
+    bool                               quit = false;
+    std::thread                        worker { [this] { run(); } };
+
+    ~FakeMessageThread()
+    {
+        { std::lock_guard<std::mutex> lk(m); quit = true; }
+        cv.notify_all();
+        worker.join();
+    }
+    void post(std::function<void()> job)
+    {
+        { std::lock_guard<std::mutex> lk(m); jobs.push_back(std::move(job)); }
+        cv.notify_all();
+    }
+    void run()
+    {
+        for (;;)
+        {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lk(m);
+                cv.wait(lk, [&] { return quit || ! jobs.empty(); });
+                if (jobs.empty()) return;
+                job = std::move(jobs.front());
+                jobs.pop_front();
+            }
+            job();
+        }
+    }
+};
+
+/// DotCharter #1340: dca_engine_reopen_device waits for the message thread with
+/// a deadline. An ASIO driver can hang inside its init after a replug; the
+/// export used to wait for ever. Here a "driver call" blocks on a gate the test
+/// holds shut.
+void scenarioBoundedCallGivesUpAndSkips()
+{
+    beginScenario("RtBoundedCallGivesUpRefusesAndSkips");
+    using namespace std::chrono_literals;
+    using dcsync::BoundedOutcome;
+
+    static std::atomic<bool> busy { false };
+    FakeMessageThread mt;
+    auto post = [&](std::function<void()> job) { mt.post(std::move(job)); };
+
+    // 1. The ordinary path: the value comes back, the flag is clear again.
+    auto ok = dcsync::callBounded([] { return 42; }, post, 2000ms, busy);
+    RT_CHECK(ok.outcome == BoundedOutcome::Ran && ok.value && *ok.value == 42, "a quick job did not return its value");
+    RT_CHECK(! busy.load(), "the busy flag stayed set after a finished job");
+
+    // An exception in the job reaches the caller.
+    struct DriverFault {};
+    bool caught = false;
+    try { (void) dcsync::callBounded([]() -> int { throw DriverFault{}; }, post, 2000ms, busy); }
+    catch (const DriverFault&) { caught = true; }
+    RT_CHECK(caught, "the job's exception did not reach the caller");
+    RT_CHECK(! busy.load(), "the busy flag stayed set after a job that threw");
+
+    // 2. A job that blocks past the deadline: the caller gets TimedOut, with
+    //    the time it had been running.
+    auto gate = std::make_shared<std::promise<void>>();
+    std::shared_future<void> opened = gate->get_future().share();
+    auto stuckRan = std::make_shared<std::atomic<bool>>(false);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto stuck = dcsync::callBounded([opened, stuckRan] { opened.wait(); stuckRan->store(true); return 1; },
+                                     post, 150ms, busy);
+    const auto waited = std::chrono::steady_clock::now() - t0;
+    RT_CHECK(stuck.outcome == BoundedOutcome::TimedOut, "a job stuck past the deadline did not time out");
+    RT_CHECK(stuck.startedMsAgo >= 0, "a stuck job that had started was reported as never started");
+    RT_CHECK(waited < 2s, "the bounded wait took far longer than its deadline");
+    RT_CHECK(busy.load(), "the busy flag cleared while the job was still stuck");
+
+    // 3. While it is stuck, the next call is refused at once and posts nothing.
+    auto secondRan = std::make_shared<std::atomic<bool>>(false);
+    const auto t1 = std::chrono::steady_clock::now();
+    auto refused = dcsync::callBounded([secondRan] { secondRan->store(true); return 2; }, post, 5000ms, busy);
+    RT_CHECK(refused.outcome == BoundedOutcome::Busy, "a call made while one is stuck was not refused");
+    RT_CHECK(std::chrono::steady_clock::now() - t1 < 1s, "the refusal waited instead of returning at once");
+
+    // 4. Unstick the "driver": the job finishes and the flag clears.
+    gate->set_value();
+    for (int i = 0; i < 200 && busy.load(); ++i) std::this_thread::sleep_for(5ms);
+    RT_CHECK(stuckRan->load() && ! busy.load(), "the stuck job did not finish and clear the flag once unblocked");
+
+    // 5. A job that never STARTED before the deadline (the thread was busy with
+    //    something else) is skipped when it finally runs.
+    auto blocker = std::make_shared<std::promise<void>>();
+    std::shared_future<void> blockerOpen = blocker->get_future().share();
+    mt.post([blockerOpen] { blockerOpen.wait(); });
+    auto lateRan = std::make_shared<std::atomic<bool>>(false);
+    auto late = dcsync::callBounded([lateRan] { lateRan->store(true); return 3; }, post, 100ms, busy);
+    RT_CHECK(late.outcome == BoundedOutcome::TimedOut && late.startedMsAgo < 0,
+             "a job that never started was not reported as not started");
+    blocker->set_value();
+    for (int i = 0; i < 200 && busy.load(); ++i) std::this_thread::sleep_for(5ms);
+    RT_CHECK(! lateRan->load(), "a job the caller gave up on ran anyway when the thread got to it");
+    RT_CHECK(! busy.load(), "a skipped job did not clear the busy flag");
+    RT_CHECK(! secondRan->load(), "the refused call ran");
+    endScenario();
+}
+
+/// DotCharter #1340: the engine closes an ASIO device whose callbacks stopped,
+/// before JUCE's 500 ms reset timer reloads a driver whose hardware is gone.
+void scenarioDeviceSilenceWatch()
+{
+    beginScenario("RtDeviceSilenceWatchClosesOnlyAStoppedDevice");
+    using dotcharter::DeviceSilenceWatch;
+    int devA = 0, devB = 0;
+    const double block = 256.0 * 1000.0 / 48000.0;   // ~5.3 ms
+
+    auto run = [&](DeviceSilenceWatch& w, const void* dev, bool eligible, uint64_t& count,
+                   bool callbacksRun, double fromMs, double toMs, double stepMs) -> double
+    {
+        // Returns the first time the watch fired, or -1.
+        for (double t = fromMs; t <= toMs; t += stepMs)
+        {
+            if (callbacksRun) count += 10;
+            DeviceSilenceWatch::Sample s { dev, eligible, count, block, t };
+            if (w.tick(s)) return t;
+        }
+        return -1.0;
+    };
+
+    // Running device: never fires.
+    {
+        DeviceSilenceWatch w; uint64_t n = 0;
+        RT_CHECK(run(w, &devA, true, n, true, 0, 5000, 50) < 0, "the watch fired on a device whose callbacks run");
+    }
+    // Callbacks stop: fires after the threshold, well inside JUCE's 500 ms.
+    {
+        DeviceSilenceWatch w; uint64_t n = 0;
+        run(w, &devA, true, n, true, 0, 1000, 50);
+        const double fired = run(w, &devA, true, n, false, 1050, 3000, 50);
+        RT_CHECK(fired > 0, "the watch did not fire after the callbacks stopped");
+        RT_CHECK(fired - 1000 > DeviceSilenceWatch::kMinSilenceMs && fired - 1000 <= 400,
+                 "the watch fired " + std::to_string(fired - 1000) + " ms after the last callback, not in (200, 400]");
+        // ...once: disarmed until the callbacks run again.
+        RT_CHECK(run(w, &devA, true, n, false, fired + 50, fired + 3000, 50) < 0, "the watch fired twice for one stop");
+    }
+    // Never-started device (open, no callbacks yet): never fires.
+    {
+        DeviceSilenceWatch w; uint64_t n = 0;
+        RT_CHECK(run(w, &devA, true, n, false, 0, 3000, 50) < 0, "the watch fired on a device that never called back");
+    }
+    // Not eligible (WASAPI, closed, not playing, control panel up): never fires.
+    {
+        DeviceSilenceWatch w; uint64_t n = 0;
+        run(w, &devA, false, n, true, 0, 1000, 50);
+        RT_CHECK(run(w, &devA, false, n, false, 1050, 3000, 50) < 0, "the watch fired on a device it must leave alone");
+    }
+    // The counter reset to 0 by the xrun-stats window is a sign of life.
+    {
+        DeviceSilenceWatch w; uint64_t n = 0;
+        run(w, &devA, true, n, true, 0, 1000, 50);
+        n = 0;
+        RT_CHECK(run(w, &devA, true, n, true, 1050, 3000, 50) < 0, "a counter reset made the watch fire");
+    }
+    // A late tick (the PC slept, the thread was busy) restarts the measurement.
+    {
+        DeviceSilenceWatch w; uint64_t n = 0;
+        run(w, &devA, true, n, true, 0, 1000, 50);
+        DeviceSilenceWatch::Sample s { &devA, true, n, block, 1000 + 10000 };
+        RT_CHECK(! w.tick(s), "the watch fired on the first tick after a long gap");
+    }
+    // A new device object starts disarmed.
+    {
+        DeviceSilenceWatch w; uint64_t n = 0;
+        run(w, &devA, true, n, true, 0, 1000, 50);
+        RT_CHECK(run(w, &devB, true, n, false, 1050, 3000, 50) < 0, "the watch fired on a fresh device that never called back");
+    }
+    // A huge block stretches the threshold.
+    RT_CHECK(DeviceSilenceWatch::threshold(186.0) > 700.0, "the threshold does not cover four large blocks");
+    endScenario();
+}
+
 /// The C ABI's plugin handle around a heap stub, plus a dca engine on the
 /// manual-pump null device — the export layer the Fixture above bypasses.
 struct AbiPluginFixture
@@ -15006,8 +15191,9 @@ void scenarioNeverPublishedSourceSkipsTheClockDrain()
 
 /// A GROUPED SOURCE REPORTS ITS AUDIBLE POSITION. Its own stretcher is bypassed;
 /// the samples sit in the shared stem-group stretcher instead, so the audible
-/// position (and the song clock that reads it) is the transport position minus
-/// the GROUP stretcher's read-ahead in file seconds: raw - readAhead / sr * tempo.
+/// position is the transport position minus the GROUP stretcher's read-ahead in
+/// file seconds: raw - readAhead / sr * tempo. The song clock also takes off the
+/// group stretcher's own latency the same way (#1242).
 void scenarioGroupedSourceReportsAudiblePosition()
 {
     beginScenario("RtGroupedSourceReportsAudiblePosition");
@@ -15033,6 +15219,9 @@ void scenarioGroupedSourceReportsAudiblePosition()
     const double expected  = std::max(0.0, raw - (double) readAhead / (double) fx.sampleRate() * (double) kTempo);
     double clockPos = 0.0, clockTempo = 0.0; bool playing = false; uint32_t gen = 0;
     src.readSongClockRt(clockPos, playing, gen, clockTempo);
+    // The song clock also takes off the group stretcher's own latency (#1242).
+    const double expectedClock = std::max(0.0, expected - (double) src.getStretcherLatencySamples()
+                                                          / (double) fx.sampleRate() * (double) kTempo);
     note("grouped at " + std::to_string(kTempo) + ": raw " + std::to_string(raw) + " s, audible "
          + std::to_string(audible) + " s, song clock " + std::to_string(clockPos) + " s, group read-ahead "
          + std::to_string(readAhead) + " samples, expected " + std::to_string(expected) + " s");
@@ -15040,9 +15229,9 @@ void scenarioGroupedSourceReportsAudiblePosition()
     RT_CHECK(std::abs(audible - expected) < 1.0e-9,
              "the audible position of a grouped source ignores the group stretcher's read-ahead ("
              + std::to_string(audible) + " s, expected " + std::to_string(expected) + " s)");
-    RT_CHECK(std::abs(clockPos - expected) < 1.0e-9 && std::abs(clockTempo - (double) kTempo) < 1.0e-6,
+    RT_CHECK(std::abs(clockPos - expectedClock) < 1.0e-9 && std::abs(clockTempo - (double) kTempo) < 1.0e-6,
              "the song clock of a grouped source runs ahead of the audio (" + std::to_string(clockPos)
-             + " s, expected " + std::to_string(expected) + " s)");
+             + " s, expected " + std::to_string(expectedClock) + " s)");
     src.pause();
     e.setSourceStemGrouped(&src, false);
     endScenario();
@@ -15800,6 +15989,371 @@ void scenarioDiatonicHarmonizerFollowsNotesWithoutAllocating()
     endScenario();
 }
 
+// ---------------------------------------------------------------------------
+// DotCharter #1239 (ABI v54): the stretcher's own latency.
+// ---------------------------------------------------------------------------
+// The audible position takes off only the stretcher's READY output, so with a
+// speed change or a pitch shift it ran ahead of the heard song by the audio
+// still inside Rubber Band's analysis window. TransportSource now reports that
+// latency (output samples), and the audible position minus it, converted to
+// song time at the play rate, must be the song actually coming out.
+//
+// Same chirp as the speed-crossing scenario: the output frequency IS the song
+// position (divided by the pitch scale when the pitch is shifted). For every
+// block, the position the engine reports after it is compared with the song
+// read off the output at the block's end. Hook armed for the whole run.
+// `tempoAfter` > 0 changes the speed to it halfway through (between blocks, as
+// the managed setter does); the song held in the stretcher then drains at the
+// old rate, and the reported latency must follow it, not jump.
+void scenarioStretcherLatencyMatchesTheHeardSong(double tempo, double semitones, bool faster, bool grouped,
+                                                 const char* name, double tempoAfter = -1.0,
+                                                 double semitonesAfter = 0.0)
+{
+    using namespace speedcross;
+    beginScenario(name);
+
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); endScenario(); return; }
+    auto& engine = fx.engine();
+    engine.setStretchFaster(faster);
+    const int sr = fx.sampleRate(), blk = fx.blockSize();
+
+    const auto blob = makeChirpWavBlob(sr);
+    if (blob.getSize() == 0) { fail("could not synthesise the chirp"); endScenario(); return; }
+    TransportSource src(engine);
+    const auto err = src.openMemory(blob.getData(), blob.getSize(), "wav");
+    if (err.isNotEmpty()) { fail("openMemory failed: " + err.toStdString()); endScenario(); return; }
+    if (grouped) engine.setSourceStemGrouped(&src, true);
+    RT_CHECK(src.isStretcherBypassed() == grouped, "the source is not routed through the stem group");
+    auto* dev = nulldev::manualDevice();
+    if (dev == nullptr) { fail("no manual null device"); endScenario(); return; }
+
+    if (grouped) { engine.setStemGroupTempo((float) tempo); engine.setStemGroupPitch((float) semitones); }
+    else         { src.setTempoFactor((float) tempo);       src.setPitchSemitones((float) semitones); }
+    src.seekSeconds(3.0);
+
+    // Four seconds of output: 0.4 s of song at 0.1x, six at 1.5x.
+    const int kBlocks = (int) (4.0 * sr / blk);
+    struct Tick { size_t end; double audible; int latency; double tempo; };
+    const int  changeAt   = kBlocks / 2;
+    const bool changes    = tempoAfter > 0.0;
+    double     tempoNow   = tempo;
+    std::vector<Tick>  ticks;
+    std::vector<float> out;
+    ticks.reserve((size_t) kBlocks);
+    out.reserve((size_t) kBlocks * (size_t) blk);
+
+    src.play();
+    fx.pumpWarm(1);
+    dcrt::reset();
+    dcrt::arm();
+    for (int b = 0; b < kBlocks; ++b)
+    {
+        if (changes && b == changeAt)
+        {
+            tempoNow = tempoAfter;
+            if (grouped) { engine.setStemGroupTempo((float) tempoAfter); engine.setStemGroupPitch((float) semitonesAfter); }
+            else         { src.setTempoFactor((float) tempoAfter);       src.setPitchSemitones((float) semitonesAfter); }
+        }
+        dcrt::g_currentBlock.store((unsigned) b, std::memory_order_relaxed);
+        { dcrt::ScopedRtThread rt; nulldev::pump(1); }
+        const auto& o = dev->manualOutputBuffers()[0];
+        out.insert(out.end(), o.begin(), o.begin() + blk);
+        ticks.push_back({ out.size(), src.getAudiblePositionSeconds(), src.getStretcherLatencySamples(), tempoNow });
+    }
+    dcrt::disarm();
+    const int allocs = dcrt::allocCount();
+    if (allocs > 0) reportHeap(name);
+    dcrt::reset();
+    src.pause();
+    if (grouped) engine.setSourceStemGrouped(&src, false);
+
+    // A change must not open a gap in the sound. The chirp has a constant
+    // level, so a dropout shows as a silent block after the change. Rubber
+    // Band's own answer to a sudden ratio change on a pure tone is a short dip
+    // and a phase step. The deepest seen: R2 going from +3 to +6 semitones
+    // dips to 3.6 % of the level for one block on the code before #1241 and
+    // 3.7 % after it (R3 from unity: ~10 %), so that dip is Rubber Band's own.
+    // The floor sits at 2 %, under it with a margin: a real dropout is a
+    // silent block, near 0 %. The note logs both numbers so a change in the
+    // transition stays visible.
+    if (changes)
+    {
+        const size_t changeSample = (size_t) changeAt * (size_t) blk;
+        auto blockRms = [&](size_t b) {
+            double s = 0.0;
+            for (size_t i = b * (size_t) blk; i < (b + 1) * (size_t) blk; ++i) s += (double) out[i] * out[i];
+            return std::sqrt(s / blk);
+        };
+        auto maxStep = [&](size_t from, size_t to) {
+            float m = 0.0f;
+            for (size_t i = std::max<size_t>(from, 1); i < to && i < out.size(); ++i)
+                m = std::max(m, std::abs(out[i] - out[i - 1]));
+            return m;
+        };
+        // Steady reference: the second before the change (the padded start has settled).
+        const size_t steadyFrom = changeSample - (size_t) sr, steadyTo = changeSample - (size_t) (0.05 * sr);
+        double steadyRms = 0.0;
+        for (size_t b = steadyFrom / blk; b < steadyTo / blk; ++b) steadyRms += blockRms(b);
+        steadyRms /= (double) (steadyTo / blk - steadyFrom / blk);
+        const float steadyStep = maxStep(steadyFrom, steadyTo);
+        double quietest = 1e9;
+        for (size_t b = (size_t) changeAt; b < (size_t) changeAt + (size_t) (0.5 * sr / blk); ++b)
+            quietest = std::min(quietest, blockRms(b));
+        const float changeStep = maxStep(changeSample, changeSample + (size_t) (0.5 * sr));
+        note("across the change: quietest block " + std::to_string(quietest / steadyRms * 100.0)
+             + " % of the steady level, largest sample step " + std::to_string(changeStep)
+             + " (steady " + std::to_string(steadyStep) + ")");
+        RT_CHECK(quietest >= 0.02 * steadyRms,
+                 std::string(name) + ": a block after the change fell to "
+                 + std::to_string(quietest / steadyRms * 100.0) + " % of the steady level -- a gap");
+    }
+
+    // The chirp's song position, undoing the pitch shift: f_out = f_song * scale.
+    auto readings = readSongPositions(out, sr);
+    const double changeOut = (double) changeAt * blk;
+    for (auto& r : readings)
+    {
+        const double st    = changes && r.centre >= changeOut ? semitonesAfter : semitones;
+        const double scale = std::pow(2.0, st / 12.0);
+        r.song = ((kF0 + kK * r.song) / scale - kF0) / kK;
+    }
+
+    std::vector<double> errWith, errWithout;
+    int maxLatency = 0, minLatency = 1 << 30;
+    for (const auto& t : ticks)
+    {
+        // Skip the first second (the padded start settles) and the tail the
+        // line fit cannot see past.
+        if (t.end < (size_t) sr || t.end + (size_t) (0.15 * sr) > out.size()) continue;
+        // The line fit cannot straddle the speed change (nor the analysis
+        // window the pitch change), so skip the readings around it.
+        if (changes && std::abs((double) t.end - changeOut) < 0.15 * sr) continue;
+        const double heard = songAt(readings, (double) t.end, sr);
+        if (std::isnan(heard)) continue;
+        const double latSong = (double) t.latency / sr * t.tempo;
+        errWithout.push_back(t.audible - heard);
+        errWith.push_back(t.audible - latSong - heard);
+        maxLatency = std::max(maxLatency, t.latency);
+        minLatency = std::min(minLatency, t.latency);
+    }
+    auto median = [](std::vector<double> v) {
+        if (v.empty()) return std::nan("");
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    const double mWith = median(errWith), mWithout = median(errWithout);
+    // The 95th percentile of the error's size: a latency that lags a speed
+    // change shows here while the old audio drains, even if the median is fine.
+    std::vector<double> absWith;
+    for (double e : errWith) absWith.push_back(std::abs(e));
+    std::sort(absWith.begin(), absWith.end());
+    const double p95 = absWith.empty() ? std::nan("") : absWith[(absWith.size() * 95) / 100];
+    const bool   stretched = std::abs(tempo - 1.0) > 1e-6 || std::abs(semitones) > 1e-6 || changes;
+    note("tempo " + std::to_string(tempo) + ", pitch " + std::to_string(semitones) + " st: latency "
+         + std::to_string(minLatency) + ".." + std::to_string(maxLatency) + " samples; playhead minus heard song "
+         + std::to_string(mWithout * 1000.0) + " ms before, " + std::to_string(mWith * 1000.0) + " ms after, p95 "
+         + std::to_string(p95 * 1000.0) + " ms (" + std::to_string(errWith.size()) + " blocks)");
+
+    RT_CHECK(errWith.size() > 100, "too few blocks could be read off the output -- the comparison is vacuous");
+    // The playhead may be off the sound by at most 2 ms of song (R3: the
+    // count is exact, what is left is the chirp's own reading noise) and 95 %
+    // of the blocks by 4 ms. R2 (Faster) aligns its padded start only roughly,
+    // which leaves a steady few ms of song (it was 40 to 70 ms before the
+    // latency was counted at all), and the chirp reads noisily through it
+    // (see the speed-crossing scenario): 12 ms, and 35 ms for 95 % of the blocks.
+    // After a speed change the count re-attributes Rubber Band's look-ahead to
+    // the new ratio as a whole, which leaves up to 3 ms of song.
+    const double tol    = faster ? 0.012 : changes ? 0.003 : 0.002;
+    const double tolP95 = faster ? 0.035 : 0.004;
+    RT_CHECK(! std::isnan(mWith) && std::abs(mWith) <= tol,
+             std::string(name) + ": the reported position minus the stretcher latency is "
+             + std::to_string(mWith * 1000.0) + " ms of song away from the heard song (allowed "
+             + std::to_string(tol * 1000.0) + ")");
+    RT_CHECK(! std::isnan(p95) && p95 <= tolP95,
+             std::string(name) + ": 5 % of the blocks are more than " + std::to_string(p95 * 1000.0)
+             + " ms of song away from the heard song (allowed " + std::to_string(tolP95 * 1000.0) + ")");
+    if (changes)
+        RT_CHECK(maxLatency > 0, "the stretcher ran but reported no latency");
+    else if (stretched)
+        RT_CHECK(minLatency > 0, "the stretcher ran but reported no latency");
+    else
+        RT_CHECK(maxLatency == 0, "the unity pass-through reported a stretcher latency");
+    RT_CHECK(allocs == 0, "the stretched run allocated " + std::to_string(allocs) + " time(s) on the callback");
+    endScenario();
+}
+
+void scenarioStretcherLatencyMatchesTheHeardSongAt0_1() { scenarioStretcherLatencyMatchesTheHeardSong(0.1, 0.0, false, false, "RtStretcherLatencyMatchesTheHeardSongAt0_1"); }
+void scenarioStretcherLatencyMatchesTheHeardSongAt0_5() { scenarioStretcherLatencyMatchesTheHeardSong(0.5, 0.0, false, false, "RtStretcherLatencyMatchesTheHeardSongAt0_5"); }
+void scenarioStretcherLatencyMatchesTheHeardSongAt1_0() { scenarioStretcherLatencyMatchesTheHeardSong(1.0, 0.0, false, false, "RtStretcherLatencyMatchesTheHeardSongAt1_0"); }
+void scenarioStretcherLatencyMatchesTheHeardSongAt1_5() { scenarioStretcherLatencyMatchesTheHeardSong(1.5, 0.0, false, false, "RtStretcherLatencyMatchesTheHeardSongAt1_5"); }
+void scenarioStretcherLatencyMatchesTheHeardSongPitchUp() { scenarioStretcherLatencyMatchesTheHeardSong(1.0, 3.0, false, false, "RtStretcherLatencyMatchesTheHeardSongPitchUp"); }
+void scenarioStretcherLatencyMatchesTheHeardSongSlowPitchDown() { scenarioStretcherLatencyMatchesTheHeardSong(0.5, -2.0, false, false, "RtStretcherLatencyMatchesTheHeardSongSlowPitchDown"); }
+void scenarioStretcherLatencyMatchesTheHeardSongFaster() { scenarioStretcherLatencyMatchesTheHeardSong(0.5, 0.0, true, false, "RtStretcherLatencyMatchesTheHeardSongFaster"); }
+void scenarioStretcherLatencyMatchesTheHeardSongFasterAt0_1() { scenarioStretcherLatencyMatchesTheHeardSong(0.1, 0.0, true, false, "RtStretcherLatencyMatchesTheHeardSongFasterAt0_1"); }
+void scenarioStretcherLatencyMatchesTheHeardSongFasterAt1_5() { scenarioStretcherLatencyMatchesTheHeardSong(1.5, 0.0, true, false, "RtStretcherLatencyMatchesTheHeardSongFasterAt1_5"); }
+void scenarioStretcherLatencyMatchesTheHeardSongFasterPitchUp() { scenarioStretcherLatencyMatchesTheHeardSong(1.0, 3.0, true, false, "RtStretcherLatencyMatchesTheHeardSongFasterPitchUp"); }
+void scenarioStretcherLatencyFollowsASpeedChange1_5To0_1() { scenarioStretcherLatencyMatchesTheHeardSong(1.5, 0.0, false, false, "RtStretcherLatencyFollowsASpeedChange1_5To0_1", 0.1); }
+void scenarioStretcherLatencyFollowsASpeedChange1_0To0_5() { scenarioStretcherLatencyMatchesTheHeardSong(1.0, 0.0, false, false, "RtStretcherLatencyFollowsASpeedChange1_0To0_5", 0.5); }
+void scenarioStretcherLatencyFollowsASpeedChange0_5To1_0() { scenarioStretcherLatencyMatchesTheHeardSong(0.5, 0.0, false, false, "RtStretcherLatencyFollowsASpeedChange0_5To1_0", 1.0); }
+void scenarioStretcherLatencyMatchesTheHeardSongStemGroup() { scenarioStretcherLatencyMatchesTheHeardSong(0.5, 0.0, false, true, "RtStretcherLatencyMatchesTheHeardSongStemGroup"); }
+
+// ---------------------------------------------------------------------------
+// DotCharter #1242: the chart voice follows the song as it is heard.
+// ---------------------------------------------------------------------------
+// The engine's song clock (the one the chart source's scheduler follows) used
+// the audible position only, so with a speed change or a pitch shift the chart
+// voice ran ahead of the heard song by the audio still inside Rubber Band. Same
+// chirp and reading as the stretcher-latency scenario above, but the position
+// compared with the heard song is the one the chart scheduler actually used for
+// the block (dca_chart_source_status.song_seconds). The chart holds one note far
+// past the end of the song, so the scheduler runs every block but never sounds
+// into the chirp. Hook armed for the whole run.
+void scenarioChartClockMatchesTheHeardSong(double tempo, double semitones, bool grouped, const char* name)
+{
+    using namespace speedcross;
+    beginScenario(name);
+
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); endScenario(); return; }
+    auto& engine = fx.engine();
+    const int sr = fx.sampleRate(), blk = fx.blockSize();
+
+    const auto blob = makeChirpWavBlob(sr);
+    if (blob.getSize() == 0) { fail("could not synthesise the chirp"); endScenario(); return; }
+    TransportSource src(engine);
+    const auto err = src.openMemory(blob.getData(), blob.getSize(), "wav");
+    if (err.isNotEmpty()) { fail("openMemory failed: " + err.toStdString()); endScenario(); return; }
+    if (grouped) engine.setSourceStemGrouped(&src, true);
+    auto* dev = nulldev::manualDevice();
+    if (dev == nullptr) { fail("no manual null device"); endScenario(); return; }
+
+    dca_chart_note n{};
+    n.start_seconds   = 1000.0;
+    n.release_seconds = 1001.0;
+    n.sustain_seconds = 1.0;
+    n.pitch           = 45.0f;
+    n.velocity        = 0.9f;
+    n.string_index    = 4;
+    n.fret            = 0;
+    n.slide_to_fret   = -1.0f;
+    n.chord_id        = -1;
+    n.bend_first      = -1;
+    std::string error;
+    RT_CHECK(engine.setSongClockSource(&src), "the song source was refused as the clock");
+    RT_CHECK(engine.setChartNotes(0, &n, 1, (int32_t) sizeof(dca_chart_note), nullptr, 0, error),
+             "chart table rejected: " + error);
+    RT_CHECK(engine.setChartSourceEnabled(0, true), "chart source enable failed");
+
+    if (grouped) { engine.setStemGroupTempo((float) tempo); engine.setStemGroupPitch((float) semitones); }
+    else         { src.setTempoFactor((float) tempo);       src.setPitchSemitones((float) semitones); }
+    src.seekSeconds(3.0);
+
+    const int kBlocks = (int) (4.0 * sr / blk);
+    struct Tick { size_t end; double chart; double audible; int latency; };
+    std::vector<Tick>  ticks;
+    std::vector<float> out;
+    ticks.reserve((size_t) kBlocks);
+    out.reserve((size_t) kBlocks * (size_t) blk);
+
+    src.play();
+    fx.pumpWarm(1);
+    dcrt::reset();
+    dcrt::arm();
+    for (int b = 0; b < kBlocks; ++b)
+    {
+        dcrt::g_currentBlock.store((unsigned) b, std::memory_order_relaxed);
+        { dcrt::ScopedRtThread rt; nulldev::pump(1); }
+        const auto& o = dev->manualOutputBuffers()[0];
+        out.insert(out.end(), o.begin(), o.begin() + blk);
+        dca_chart_source_status st{};
+        st.struct_bytes = (int32_t) sizeof(st);
+        const bool okStatus = engine.getChartStatus(0, st);
+        ticks.push_back({ out.size(), okStatus && st.clock_playing ? st.song_seconds : std::nan(""),
+                          src.getAudiblePositionSeconds(), src.getStretcherLatencySamples() });
+    }
+    dcrt::disarm();
+    const int allocs = dcrt::allocCount();
+    dcrt::reset();
+    src.pause();
+    engine.setChartSourceEnabled(0, false);
+    engine.forgetSongClockSource(&src);
+    if (grouped) engine.setSourceStemGrouped(&src, false);
+
+    auto readings = readSongPositions(out, sr);
+    const double scale = std::pow(2.0, semitones / 12.0);
+    for (auto& r : readings) r.song = ((kF0 + kK * r.song) / scale - kF0) / kK;
+
+    std::vector<double> errChart, errAudible;
+    int maxLatency = 0;
+    for (const auto& t : ticks)
+    {
+        if (t.end < (size_t) sr || t.end + (size_t) (0.15 * sr) > out.size()) continue;
+        if (std::isnan(t.chart)) continue;
+        const double heard = songAt(readings, (double) t.end, sr);
+        if (std::isnan(heard)) continue;
+        errChart.push_back(t.chart - heard);
+        errAudible.push_back(t.audible - heard);
+        maxLatency = std::max(maxLatency, t.latency);
+    }
+    auto median = [](std::vector<double> v) {
+        if (v.empty()) return std::nan("");
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    const double mChart = median(errChart), mAudible = median(errAudible);
+    std::vector<double> absChart;
+    for (double e : errChart) absChart.push_back(std::abs(e));
+    std::sort(absChart.begin(), absChart.end());
+    const double p95 = absChart.empty() ? std::nan("") : absChart[(absChart.size() * 95) / 100];
+    note("tempo " + std::to_string(tempo) + ", pitch " + std::to_string(semitones) + " st: latency up to "
+         + std::to_string(maxLatency) + " samples; chart clock minus heard song " + std::to_string(mChart * 1000.0)
+         + " ms (p95 " + std::to_string(p95 * 1000.0) + " ms), audible position minus heard song "
+         + std::to_string(mAudible * 1000.0) + " ms (" + std::to_string(errChart.size()) + " blocks)");
+
+    RT_CHECK(errChart.size() > 100, "too few blocks had a running chart clock -- the comparison is vacuous");
+    // The same bounds as the stretcher-latency scenario (R3): 2 ms of song for
+    // the median, 4 ms for 95 % of the blocks.
+    RT_CHECK(! std::isnan(mChart) && std::abs(mChart) <= 0.002,
+             std::string(name) + ": the chart voice's clock is " + std::to_string(mChart * 1000.0)
+             + " ms of song away from the heard song (allowed 2)");
+    RT_CHECK(! std::isnan(p95) && p95 <= 0.004,
+             std::string(name) + ": 5 % of the blocks put the chart clock more than "
+             + std::to_string(p95 * 1000.0) + " ms of song away from the heard song (allowed 4)");
+    RT_CHECK(allocs == 0, "the chart clock run allocated " + std::to_string(allocs) + " time(s) on the callback");
+    endScenario();
+}
+
+void scenarioChartClockMatchesTheHeardSongAt0_1() { scenarioChartClockMatchesTheHeardSong(0.1, 0.0, false, "RtChartClockMatchesTheHeardSongAt0_1"); }
+void scenarioChartClockMatchesTheHeardSongAt0_5() { scenarioChartClockMatchesTheHeardSong(0.5, 0.0, false, "RtChartClockMatchesTheHeardSongAt0_5"); }
+void scenarioChartClockMatchesTheHeardSongAt1_0() { scenarioChartClockMatchesTheHeardSong(1.0, 0.0, false, "RtChartClockMatchesTheHeardSongAt1_0"); }
+void scenarioChartClockMatchesTheHeardSongAt1_5() { scenarioChartClockMatchesTheHeardSong(1.5, 0.0, false, "RtChartClockMatchesTheHeardSongAt1_5"); }
+void scenarioChartClockMatchesTheHeardSongPitchUp() { scenarioChartClockMatchesTheHeardSong(1.0, 3.0, false, "RtChartClockMatchesTheHeardSongPitchUp"); }
+void scenarioChartClockMatchesTheHeardSongSlowPitchDown() { scenarioChartClockMatchesTheHeardSong(0.5, -2.0, false, "RtChartClockMatchesTheHeardSongSlowPitchDown"); }
+void scenarioChartClockMatchesTheHeardSongStemGroup() { scenarioChartClockMatchesTheHeardSong(0.5, 0.0, true, "RtChartClockMatchesTheHeardSongStemGroup"); }
+
+// DotCharter #1241: the pitch (and the speed) changed WHILE the song plays.
+// Same harness, hook armed across the change: the new ratio reaches Rubber Band
+// on the audio thread, so anything it sizes or rebuilds for the new ratio
+// shows up here as an allocation. Each one also keeps the latency checks, so a
+// fix cannot pass by dropping the change or desyncing the playhead.
+void scenarioPitchChangeMidPlayFiner()     { scenarioStretcherLatencyMatchesTheHeardSong(1.0,  3.0, false, false, "RtPitchChangeMidPlayIsAllocationFreeFiner",     1.0, -2.0); }
+void scenarioPitchChangeFromUnityFiner()   { scenarioStretcherLatencyMatchesTheHeardSong(1.0,  0.0, false, false, "RtPitchChangeFromUnityMidPlayIsAllocationFree", 1.0,  4.0); }
+void scenarioPitchChangeMidPlayFaster()    { scenarioStretcherLatencyMatchesTheHeardSong(1.0,  3.0, true,  false, "RtPitchChangeMidPlayIsAllocationFreeFaster",    1.0,  6.0); }
+// R2 crossing pitch 1.0 moves its resampler to the other side of the stretch
+// and RESETS it mid-song, which restarts it from its pre-sized idle buffer and
+// its old fill. applyRatiosLocked accounts for both sides' fill, so the
+// playhead keeps R2's ordinary bound: before #1241 4.3 ms of song off (p95
+// 24.7 ms), with the pre-sizing and no correction 8.2 ms (p95 18.7 ms), now
+// 5.1 ms (p95 14.7 ms). The Up and Leaving variants cover the other two resets.
+void scenarioPitchCrossingUnityFaster()    { scenarioStretcherLatencyMatchesTheHeardSong(1.0,  3.0, true,  false, "RtPitchCrossingUnityIsAllocationFreeFaster",    1.0, -2.0); }
+void scenarioPitchCrossingUnityUpFaster()  { scenarioStretcherLatencyMatchesTheHeardSong(1.0, -2.0, true,  false, "RtPitchCrossingUnityUpIsAllocationFreeFaster",  1.0,  3.0); }
+// R2 leaving pitch 1.0 mid-play (speed 0.8 keeps it stretching at unity pitch).
+void scenarioPitchLeavingUnityFaster()     { scenarioStretcherLatencyMatchesTheHeardSong(0.8,  0.0, true,  false, "RtPitchLeavingUnityIsAllocationFreeFaster",     0.8,  4.0); }
+void scenarioPitchChangeMidPlayStemGroup() { scenarioStretcherLatencyMatchesTheHeardSong(0.8,  2.0, false, true,  "RtPitchChangeMidPlayIsAllocationFreeStemGroup", 0.8, -3.0); }
+void scenarioSpeedChangeMidPlayFaster()    { scenarioStretcherLatencyMatchesTheHeardSong(1.5,  0.0, true,  false, "RtSpeedChangeMidPlayIsAllocationFreeFaster",    0.5,  0.0); }
+void scenarioSpeedAndPitchChangeMidPlay()  { scenarioStretcherLatencyMatchesTheHeardSong(0.5, -2.0, false, false, "RtSpeedAndPitchChangeMidPlayIsAllocationFree",  1.25, 5.0); }
+
 int main(int argc, char** argv)
 {
     std::string baselinePath, lockSitesPath, only;
@@ -16051,6 +16605,41 @@ int main(int argc, char** argv)
     run("RtClickGroupGainsAreSeparate",                        &scenarioClickGroupGainsAreSeparate);
     // DotCharter #1082 (the diatonic harmonizer pedal), appended last.
     run("RtDiatonicHarmonizerFollowsNotesWithoutAllocating",   &scenarioDiatonicHarmonizerFollowsNotesWithoutAllocating);
+    // DotCharter #1239 (ABI v54: the stretcher latency), appended last.
+    run("RtStretcherLatencyMatchesTheHeardSongAt0_1", &scenarioStretcherLatencyMatchesTheHeardSongAt0_1);
+    run("RtStretcherLatencyMatchesTheHeardSongAt0_5", &scenarioStretcherLatencyMatchesTheHeardSongAt0_5);
+    run("RtStretcherLatencyMatchesTheHeardSongAt1_0", &scenarioStretcherLatencyMatchesTheHeardSongAt1_0);
+    run("RtStretcherLatencyMatchesTheHeardSongAt1_5", &scenarioStretcherLatencyMatchesTheHeardSongAt1_5);
+    run("RtStretcherLatencyMatchesTheHeardSongPitchUp", &scenarioStretcherLatencyMatchesTheHeardSongPitchUp);
+    run("RtStretcherLatencyMatchesTheHeardSongSlowPitchDown", &scenarioStretcherLatencyMatchesTheHeardSongSlowPitchDown);
+    run("RtStretcherLatencyMatchesTheHeardSongFaster", &scenarioStretcherLatencyMatchesTheHeardSongFaster);
+    run("RtStretcherLatencyMatchesTheHeardSongStemGroup", &scenarioStretcherLatencyMatchesTheHeardSongStemGroup);
+    run("RtStretcherLatencyMatchesTheHeardSongFasterAt0_1", &scenarioStretcherLatencyMatchesTheHeardSongFasterAt0_1);
+    run("RtStretcherLatencyMatchesTheHeardSongFasterAt1_5", &scenarioStretcherLatencyMatchesTheHeardSongFasterAt1_5);
+    run("RtStretcherLatencyMatchesTheHeardSongFasterPitchUp", &scenarioStretcherLatencyMatchesTheHeardSongFasterPitchUp);
+    run("RtStretcherLatencyFollowsASpeedChange1_5To0_1", &scenarioStretcherLatencyFollowsASpeedChange1_5To0_1);
+    run("RtStretcherLatencyFollowsASpeedChange1_0To0_5", &scenarioStretcherLatencyFollowsASpeedChange1_0To0_5);
+    run("RtStretcherLatencyFollowsASpeedChange0_5To1_0", &scenarioStretcherLatencyFollowsASpeedChange0_5To1_0);
+    // DotCharter #1242 (the chart voice's clock minus the stretcher latency), appended last.
+    run("RtChartClockMatchesTheHeardSongAt0_1", &scenarioChartClockMatchesTheHeardSongAt0_1);
+    run("RtChartClockMatchesTheHeardSongAt0_5", &scenarioChartClockMatchesTheHeardSongAt0_5);
+    run("RtChartClockMatchesTheHeardSongAt1_0", &scenarioChartClockMatchesTheHeardSongAt1_0);
+    run("RtChartClockMatchesTheHeardSongAt1_5", &scenarioChartClockMatchesTheHeardSongAt1_5);
+    run("RtChartClockMatchesTheHeardSongPitchUp", &scenarioChartClockMatchesTheHeardSongPitchUp);
+    run("RtChartClockMatchesTheHeardSongSlowPitchDown", &scenarioChartClockMatchesTheHeardSongSlowPitchDown);
+    run("RtChartClockMatchesTheHeardSongStemGroup", &scenarioChartClockMatchesTheHeardSongStemGroup);
+    run("RtPitchChangeMidPlayIsAllocationFreeFiner", &scenarioPitchChangeMidPlayFiner);
+    run("RtPitchChangeFromUnityMidPlayIsAllocationFree", &scenarioPitchChangeFromUnityFiner);
+    run("RtPitchChangeMidPlayIsAllocationFreeFaster", &scenarioPitchChangeMidPlayFaster);
+    run("RtPitchChangeMidPlayIsAllocationFreeStemGroup", &scenarioPitchChangeMidPlayStemGroup);
+    run("RtSpeedChangeMidPlayIsAllocationFreeFaster", &scenarioSpeedChangeMidPlayFaster);
+    run("RtSpeedAndPitchChangeMidPlayIsAllocationFree", &scenarioSpeedAndPitchChangeMidPlay);
+    run("RtPitchCrossingUnityIsAllocationFreeFaster", &scenarioPitchCrossingUnityFaster);
+    run("RtPitchCrossingUnityUpIsAllocationFreeFaster", &scenarioPitchCrossingUnityUpFaster);
+    run("RtPitchLeavingUnityIsAllocationFreeFaster", &scenarioPitchLeavingUnityFaster);
+    // DotCharter #1340 (bounded reopen wait, ASIO silence watch), appended last.
+    run("RtBoundedCallGivesUpRefusesAndSkips",                  &scenarioBoundedCallGivesUpAndSkips);
+    run("RtDeviceSilenceWatchClosesOnlyAStoppedDevice",         &scenarioDeviceSilenceWatch);
 
     // --- meta: the run-list ORDER -----------------------------------------
     // Runs under `--only` as well, unlike the two meta-assertions below: it

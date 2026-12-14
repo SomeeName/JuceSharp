@@ -7,7 +7,27 @@ The version lives in `Directory.Build.props` at the repository root (one
 it requires, because the managed wrapper demands exact equality and refuses a
 stale `juce_sharp.dll`.
 
-## 1.5.0 (unreleased)
+## 1.6.0 (2026-12-14)
+
+**ABI v54.**
+
+- **The time stretcher's own latency** — `dca_source_get_stretcher_latency_samples`
+  (and `JuceAudioSource.StretcherLatencySamples`) report how long after the
+  audible position the song really comes out of Rubber Band, in output samples.
+  With a speed change or a pitch shift a playhead that subtracts it matches the
+  heard sound; before, it ran ahead by about 60 ms of song at 0.5x and 100 ms
+  at 1.5x (DotCharter #1239).
+- **The chart voice follows the heard song** — the engine's song clock, which
+  the chart voice plays along to, now takes the stretcher's latency off too.
+  With a speed change or a pitch shift the chart voice sounded ahead of the song
+  by that delay (DotCharter #1242). No ABI change.
+- **An unplugged ASIO interface no longer hangs the reopen** — the engine closes
+  an ASIO device whose callbacks stopped before JUCE's reset timer reloads a
+  driver whose hardware is gone, and `dca_engine_reopen_device` waits at most
+  10 s, refuses a second call while one is stuck, and logs every driver step
+  (JUCE's ASIO log included) (DotCharter #1340). No ABI change.
+
+## 1.5.0 (2026-12-03)
 
 **ABI v53.**
 
