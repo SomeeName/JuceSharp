@@ -335,6 +335,9 @@ public interface IJuceAudioEngine : IDisposable
     /// <inheritdoc cref="JuceAudioEngine.SetInstrumentGain(float)" />
     void SetInstrumentGain(float gain);
 
+    /// <inheritdoc cref="JuceAudioEngine.SeekTogether" />
+    void SeekTogether(IReadOnlyList<JuceAudioSource> sources, TimeSpan position, bool play);
+
     /// <inheritdoc cref="JuceAudioEngine.EnumerateOutputDevicesLive" />
     IReadOnlyList<JuceAudioDevice> EnumerateOutputDevicesLive();
 

@@ -92,10 +92,10 @@ if (stream.Push(block) && stream.Latest is { IsStable: true } f)
 `Push` is allocation-free after construction. See
 [`JuceTunerStream`](../dsp/juce-tuner-stream.md).
 
-The YIN difference function is O(W*tau_max) and is the dominant cost of the
-offline pass. `useFftDifference: true` computes it through an FFT
-autocorrelation instead - ~9x faster at window 2048, agreeing with the direct
-sum to 0.0025 cents. It is OPT-IN and `JuceGuitarAnalyzer` keeps the direct path
+The YIN difference function is O(W*tau_max). The direct path compares 32 lags at
+once and stops at the first dip. `useFftDifference: true` computes it through an
+FFT autocorrelation instead, agreeing with the direct sum to 0.0025 cents. At
+window 2048 it is no longer faster than the direct path. It is OPT-IN and `JuceGuitarAnalyzer` keeps the direct path
 by default, because that analyzer's output is a bit-identity contract; pass
 `new JuceGuitarAnalyzer(sampleRate, useFastYin: true)` to switch it over.
 

@@ -19,7 +19,7 @@
 //       real-time factor: six strings ringing (re-struck chords every second,
 //       half of them with vibrato) for 60 s at 48 kHz in 128-frame blocks,
 //       plus the worst single block against its 2.67 ms budget
-//   juce_sharp_voice_render --notes <file> --out <wav> [--bass|--bass5] [--pick] [--rate R] [--bpm B] [--pack-dir D] [--suffix S]
+//   juce_sharp_voice_render --notes <file> --out <wav> [--bass|--bass5] [--open M,M,...] [--pick] [--rate R] [--bpm B] [--pack-dir D] [--suffix S]
 //       renders a note list: one note per line,
 //         <time s> <sustain s> <string> <fret> [token ...]
 //       tokens: slide=<fret> unpitched slidein=<±frets> palm dead ho po tap pick
@@ -54,6 +54,48 @@ namespace {
 SamplePack gGuitarPack, gBassPack;
 bool gHavePacks = false;
 std::string gSuffix;
+
+// --open: the open-string pitches as MIDI numbers, lowest string first ("35,40,45,50,55,59,64" for a seven-string
+// guitar in standard), so --notes can render any string count up to kMaxStrings and any tuning. Empty on a parse error.
+std::vector<double> parseOpenMidi(const std::string& text)
+{
+    std::vector<double> midi;
+    size_t pos = 0;
+    while (pos <= text.size())
+    {
+        const size_t end = std::min(text.find(',', pos), text.size());
+        const std::string item = text.substr(pos, end - pos);
+        char* stop = nullptr;
+        const double m = std::strtod(item.c_str(), &stop);
+        if (item.empty() || stop == item.c_str() || *stop != '\0' || ! (m >= 0.0 && m <= 127.0))
+            return {};
+        midi.push_back(m);
+        pos = end + 1;
+    }
+    return midi;
+}
+
+// Replaces the spec's strings with `midi`. A string below the spec's lowest keeps the lowest string's stiffness, one
+// above its highest the highest string's, so an added low string behaves like a heavier copy of the low E (or B).
+bool applyOpenMidi(InstrumentSpec& spec, const std::vector<double>& midi)
+{
+    const int n = (int) midi.size();
+    if (n < 1 || n > IVoiceCore::kMaxStrings)
+        return false;
+    const InstrumentSpec base = spec;
+    for (int i = 0; i < n; ++i)
+    {
+        const double hz = 440.0 * std::pow(2.0, (midi[(size_t) i] - 69.0) / 12.0);
+        int nearest = 0;
+        for (int s = 1; s < base.numStrings; ++s)
+            if (std::abs(base.openHz[(size_t) s] - hz) < std::abs(base.openHz[(size_t) nearest] - hz))
+                nearest = s;
+        spec.openHz[(size_t) i] = hz;
+        spec.stiffnessB[(size_t) i] = base.stiffnessB[(size_t) nearest];
+    }
+    spec.numStrings = n;
+    return true;
+}
 
 ChartTimelineVoice makeVoice(bool bass, int bassStrings = 4)
 {
@@ -1079,6 +1121,8 @@ int main(int argc, char** argv)
     bool coilSplit = false, rigBass = false;
     double rate = 48000.0, bpm = 0.0;
     int bassStrings = 0;
+    std::vector<double> openMidi;
+    bool openGiven = false;
     bool pickStyle = false;
     bool benchMode = false;
     for (int i = 1; i < argc; ++i)
@@ -1092,6 +1136,11 @@ int main(int argc, char** argv)
         else if (a == "--bpm") bpm = std::atof(next().c_str());
         else if (a == "--bass") bassStrings = 4;
         else if (a == "--bass5") bassStrings = 5;
+        else if (a == "--open")
+        {
+            openGiven = true;
+            openMidi = parseOpenMidi(next());
+        }
         else if (a == "--pick") pickStyle = true;
         else if (a == "--suffix") gSuffix = next();
         else if (a == "--models") modelsDir = next();
@@ -1219,6 +1268,11 @@ int main(int argc, char** argv)
     if (bpm > 0.0)
         s.grid(bpm, s.length);
     InstrumentSpec spec = bassStrings ? InstrumentSpec::bassGuitar(bassStrings) : InstrumentSpec::guitar();
+    if (openGiven && ! applyOpenMidi(spec, openMidi))
+    {
+        std::fprintf(stderr, "--open needs 1 to %d MIDI numbers, lowest string first\n", IVoiceCore::kMaxStrings);
+        return 2;
+    }
     if (pickStyle)
         spec.defaultKind = ExcKind::Pick;
     ChartTimelineVoice voice = gHavePacks ? ChartTimelineVoice(spec, bassStrings ? &gBassPack : &gGuitarPack)

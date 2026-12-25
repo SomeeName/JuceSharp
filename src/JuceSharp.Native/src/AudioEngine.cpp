@@ -1,9 +1,11 @@
 #include "AudioEngine.h"
+#include "DeviceList.h"
 #include "EngineAudioFormats.h"
 #include "NullAudioIODevice.h"
 #include "Utf8Truncate.h"
 #include "RubberBandAudioSource.h"
 #include "PanningAudioSource.h"
+#include "PreloadDecode.h"
 #include "wem/WemAudioFormat.h"
 #include "DeviceRateWav.h"
 #include "dsp/voice/dcvoice_pack.h"
@@ -207,6 +209,7 @@ AudioEngine::~AudioEngine()
     stop();
     player_.setSource(nullptr);
     readThread_.stopThread(2000);
+    preloadPacker_.stop();
 }
 
 juce::String AudioEngine::start(const dca_engine_config& cfg)
@@ -451,15 +454,20 @@ juce::String AudioEngine::start(const dca_engine_config& cfg)
 // block, which is exactly the shape that drifts.
 int AudioEngine::enumerateDevicesLive(bool isInput, dca_device_info* out, int capacity)
 {
-    int written = 0;
-    auto* curType = deviceManager_.getCurrentDeviceTypeObject();
-    const auto snap = deviceSnapshot();
-    for (auto* type : deviceManager_.getAvailableDeviceTypes())
+    // Never from the types deviceManager_ has: a scan empties and refills their
+    // lists, and an open on the message thread reads them (DeviceList.h).
+    auto types = listDevices(isInput);
+    if (nullDeviceByConfig_ || nulldev::isEnabled())
     {
-        if (type == nullptr) continue;
-        type->scanForDevices();
-        const auto names = type->getDeviceNames(isInput);
-        const int  defaultIdx = type->getDefaultDeviceIndex(isInput);
+        nulldev::NullAudioIODeviceType null(nullDeviceManualByConfig_);
+        null.scanForDevices();
+        types.push_back({ null.getTypeName(), null.getDeviceNames(isInput), null.getDefaultDeviceIndex(isInput) });
+    }
+
+    int written = 0;
+    const auto snap = deviceSnapshot();
+    for (const auto& [typeName, names, defaultIdx] : types)
+    {
         for (int i = 0; i < names.size(); ++i)
         {
             if (out != nullptr && written < capacity)
@@ -468,9 +476,9 @@ int AudioEngine::enumerateDevicesLive(bool isInput, dca_device_info* out, int ca
                 std::memset(&info, 0, sizeof(info));
                 copyTruncated(info.id,   sizeof(info.id),   names[i]);
                 copyTruncated(info.name, sizeof(info.name), names[i]);
-                info.driver     = typeToDriver(type->getTypeName());
+                info.driver     = typeToDriver(typeName);
                 info.is_default = (i == defaultIdx) ? 1 : 0;
-                copyTruncated(info.type_name, sizeof(info.type_name), type->getTypeName());
+                copyTruncated(info.type_name, sizeof(info.type_name), typeName);
                 // The OPEN device's numbers, for the current type only — the
                 // cheap way to fill these in without opening anything. From the
                 // SNAPSHOT, not from getCurrentAudioDevice(): this runs on
@@ -481,7 +489,7 @@ int AudioEngine::enumerateDevicesLive(bool isInput, dca_device_info* out, int ca
                 // OPEN at rather than the median of the rates it advertises.
                 // For a LIVE enumeration that is the more useful of the two,
                 // and it is the only one available without a device pointer.
-                if (type == curType && snap.open)
+                if (snap.open && typeName.hashCode() == snap.typeHash)
                 {
                     info.max_output_channels = snap.outputChannels;
                     info.max_input_channels  = snap.inputChannels;
@@ -1955,6 +1963,7 @@ void AudioEngine::setSourceStemGrouped(TransportSource* s, bool grouped)
             stemPositionable_  = std::make_unique<StemPositionableSource>(stemSubMixer_.get());
             stemGroupStretcher_ = std::make_unique<RubberBandAudioSource>(
                 stemPositionable_.get(), false, 2, &stretchQualityFlag());
+            stemGroupStretcher_->setSeekGate(seekGate_);
             stemGroupStretcher_->setBaseRatio(1.0);
             stemGroupStretcher_->setTempoFactor (stemGroupTempo_.load(std::memory_order_relaxed));
             stemGroupStretcher_->setPitchSemitones(stemGroupPitch_.load(std::memory_order_relaxed));
@@ -2032,6 +2041,31 @@ void AudioEngine::resetStemGroupStretcher()
 {
     std::lock_guard<std::mutex> lock(stemGroupMutex_);
     if (stemGroupStretcher_) stemGroupStretcher_->resetStretcher();
+}
+
+void AudioEngine::seekSources(TransportSource* const* sources, int count, double seconds, bool play)
+{
+    const std::lock_guard<std::mutex> groupLock(stemGroupMutex_);
+    const auto ticket = seekGate_.nextTicket();
+    for (int i = 0; i < count; ++i) sources[i]->setSeekTicket(ticket);
+    // While the group's stretcher passes blocks through, the stems that stay play on.
+    // While it stretches, it holds audio of all stems and is reset below, so it is
+    // left out for all of them. A block in the middle of the seek would fill it again
+    // without the stems that move, and they would come in late.
+    const auto moves = [&](TransportSource* s) { return std::find(sources, sources + count, s) != sources + count; };
+    if (stemGroupStretcher_ && std::any_of(stemSources_.begin(), stemSources_.end(), moves)
+        && (stemGroupStretcher_->stretches() || std::all_of(stemSources_.begin(), stemSources_.end(), moves)))
+        stemGroupStretcher_->seekTicket().store(ticket, std::memory_order_relaxed);
+    seekGate_.close(ticket);
+
+    bool grouped = false;
+    for (int i = 0; i < count; ++i)
+    {
+        grouped = sources[i]->seekInGroup(seconds) || grouped;
+        if (play) sources[i]->play();
+    }
+    if (grouped && stemGroupStretcher_) stemGroupStretcher_->resetStretcher();
+    seekGate_.open();
 }
 
 int AudioEngine::stemGroupReadAheadSamples() const noexcept
@@ -2144,7 +2178,7 @@ bool TransportSource::stretcherUsedFasterForTest() const noexcept
 //
 // Shared with a RE-OPEN, which is why the budget release lives here: releasing
 // it in the destructor alone meant a second openFile/openMemory on the same
-// source overwrote preloadedBytes_ and leaked the previous reservation for the
+// source forgot what it had reserved and leaked the previous reservation for the
 // life of the engine. Enough re-opens and the engine-wide budget is exhausted,
 // every later source silently falls back to STREAMING, and the JUCE read-ahead
 // lock -- the 503 ms callback stall preloading exists to remove -- comes back.
@@ -2166,12 +2200,8 @@ void TransportSource::releaseWiring()
     // The stage reads the read-ahead, which reads the reader: top down.
     streamResampler_.reset();
     streamBuffer_.reset();
+    if (memorySource_ != nullptr) engine_.releasePreloadBytes(memorySource_->samples()->takeCharge());
     memorySource_.reset();
-    if (preloadedBytes_ > 0)
-    {
-        engine_.releasePreloadBytes(preloadedBytes_);
-        preloadedBytes_ = 0;
-    }
     storedStepGain_.reset();
     readerSource_.reset();
     reader_.reset();
@@ -2210,7 +2240,8 @@ juce::String TransportSource::openFile(const juce::File& file)
     fileSampleRate_ = reader_->sampleRate;
     storedStep_ = stored.kind == devwav::Kind::Valid ? stored.chunk.step : 0.0f;
 
-    if (! wireReaderToTransport(/*requirePreload*/ dcwem::isWemReader(*reader_)))
+    if (! wireReaderToTransport(/*requirePreload*/ dcwem::isWemReader(*reader_),
+                                preload::moreReaders(*reader_, engine_.formatManager(), [&file] { return file.createInputStream(); })))
     {
         releaseWiring();
         return juce::String("A .wem must be decoded into memory and the preload budget is exhausted: ")
@@ -2289,7 +2320,9 @@ juce::String TransportSource::openMemory(const void* bytes, size_t numBytes, con
     fileSampleRate_ = reader_->sampleRate;
     storedStep_ = stored.kind == devwav::Kind::Valid ? stored.chunk.step : 0.0f;
 
-    if (! wireReaderToTransport(/*requirePreload*/ dcwem::isWemReader(*reader_)))
+    if (! wireReaderToTransport(/*requirePreload*/ dcwem::isWemReader(*reader_),
+                                preload::moreReaders(*reader_, fm, [this]
+                                            { return std::make_unique<juce::MemoryInputStream>(memoryBytes_, false); })))
     {
         releaseWiring();
         memoryBytes_.reset();
@@ -2335,23 +2368,6 @@ void AudioEngine::releasePreloadBytes(int64_t bytes) noexcept
     if (bytes > 0) preloadedBytes_.fetch_sub(bytes, std::memory_order_acq_rel);
 }
 
-// Offline file -> device rate conversion of an already-decoded buffer.
-//
-// The algorithm, why it exists at all and the three load-bearing invariants
-// (upsample only, zero net group delay, the caller reserves the GROWN size)
-// are all in LoadResampler.h. This is only the dispatcher: it hands the buffer
-// to the rational-polyphase path when the ratio is exact -- 44.1 -> 48 kHz is
-// 160:147 -- and to the original juce::WindowedSincInterpolator otherwise.
-//
-// Runs on the LOAD thread (openFile / openMemory), never on the audio thread,
-// so it may allocate and may spread itself over a few worker threads.
-static bool upsampleDecodedBuffer(juce::AudioBuffer<float>& buf,
-                                  double fromRate, double toRate,
-                                  dcload::ResampleReport& report)
-{
-    return dcload::upsampleDecodedBuffer(buf, fromRate, toRate, &report);
-}
-
 // Whether the ABI v43 converter (convertFileForDevice) writes a file: only for
 // an UPSAMPLE. Its contract writes nothing for a file at or above the device
 // rate, and a host that caches decoded songs replaces its original with the
@@ -2371,42 +2387,12 @@ static bool loadWillConvert(double deviceRate, double fileRate) noexcept
     return deviceRate > 0.0 && dcload::loadCanConvert(fileRate, deviceRate);
 }
 
-// A device-rate file's samples are worth v x step (DeviceRateWav.h), not the
-// v/32768 JUCE's 16-bit reader decodes. A load that rate-converts such a file
-// AGAIN (a device at yet another rate) scales the decode first, so the
-// conversion starts from what the song really is. Shared with
-// convertFileForDevice for the same reason as decodeWholeReader.
-static void applyStoredStepBeforeConversion(juce::AudioBuffer<float>& buf, double gain) noexcept
-{
-    if (gain != 1.0) buf.applyGain((float) gain);
-}
-
-// The whole-file decode a preload starts from, as float. Shared with
-// convertFileForDevice so the two cannot drift apart: the converter's output is
-// only bit-identical to the load's if both decode through the same call.
-// False when the buffer cannot be allocated or the reader fails.
-static bool decodeWholeReader(juce::AudioFormatReader& reader, int channels, int frames,
-                              juce::AudioBuffer<float>& decoded)
-{
-    try
-    {
-        decoded.setSize(channels, frames, false, true, false);
-        // The reader fills every channel; anything it cannot supply is cleared
-        // by setSize's clearExtraSpace above.
-        return reader.read(&decoded, 0, frames, 0, true, true);
-    }
-    catch (const std::bad_alloc&)
-    {
-        return false;   // the budget said yes and the allocator disagreed
-    }
-}
-
 // Decode the whole source into RAM if it fits the engine-wide budget.
 //
 // Returns false for anything that does not fit, cannot be sized, or fails to
 // read -- every one of which simply leaves the caller on the streaming path.
 // Runs on the LOAD thread (openFile / openMemory), never on the audio thread.
-bool TransportSource::tryPreloadIntoMemory()
+bool TransportSource::tryPreloadIntoMemory(const preload::OpenAgain& openAgain)
 {
     if (reader_ == nullptr) return false;
 
@@ -2429,54 +2415,45 @@ bool TransportSource::tryPreloadIntoMemory()
         ? (int64_t) std::llround((double) frames * devRate / fileRate)
         : frames;
 
-    // What the source HOLDS once loaded: 16-bit PCM (#411). The float buffer
-    // below is a load-thread temporary that is freed before this returns, so
-    // a load briefly needs ~3x this figure; the budget is for what stays.
+    // What the source HOLDS once loaded: 16-bit PCM (#411). While it loads, the
+    // floats need twice as much for a moment (PreloadDecode.h).
     const int64_t bytes = Int16PreloadSource::bytesFor(heldFrames, channels);
     if (! engine_.reservePreloadBytes(bytes)) return false;
 
-    // Decoded (and possibly rate-converted) as float first: the reader and the
-    // offline resampler both work in float, and quantising AFTER the
-    // conversion keeps it from adding a second rounding.
-    juce::AudioBuffer<float> decoded;
-    if (! decodeWholeReader(*reader_, channels, (int) frames, decoded))
+    // Converted to the DEVICE rate here, once, offline, in either direction,
+    // rather than by the transport's per-block linear interpolator.
+    // playbackSampleRate_ is what the transport is then told the buffer is, so
+    // its own resampler runs at ratio 1.0 and the length in seconds, every seek
+    // and the audible position are all unchanged.
+    //
+    // A device-rate file (ABI v43) is normally ALREADY at the device rate and
+    // keeps its int16 samples as they are, played at its stored step. JUCE's
+    // reader decodes them as v/32768, so one made for another rate is first
+    // scaled to its real level, v x step.
+    const bool scaledForConversion = storedStep_ > 0.0f && willConvert;
+    resampleReport_ = dcload::ResampleReport{};
+    preload::Decoded song;
+    try
+    {
+        song = preload::decodeSong(*reader_, channels, (int) frames, willConvert ? devRate : 0.0,
+                                   scaledForConversion ? (float) ((double) storedStep_ * 32768.0) : 1.0f,
+                                   resampleReport_, openAgain);
+    }
+    catch (...)
+    {
+        // The reader threw, and the open fails with its message.
+        engine_.releasePreloadBytes(bytes);
+        throw;
+    }
+    if (song.held == nullptr)
     {
         // Silent here on purpose: the ABI layer logs the outcome for every
         // open, so a failed preload already shows up as "streaming".
         engine_.releasePreloadBytes(bytes);
         return false;
     }
-
-    // Convert to the DEVICE rate here, once, offline, in either direction,
-    // rather than leaving it to the transport's per-block linear interpolator
-    // (LoadResampler.h: dcload::convertDecodedBuffer).
-    // playbackSampleRate_ is what the transport is then told the buffer is, so
-    // its own resampler runs at ratio 1.0 and the length in seconds, every seek
-    // and the audible position are all unchanged.
-    //
-    // A device-rate file (ABI v43) is normally ALREADY at the device rate and
-    // keeps its int16 samples as they are, played at its stored step; only one
-    // made for a lower rate is scaled to its real level and converted again.
-    const bool scaledForConversion = storedStep_ > 0.0f && willConvert;
-    if (scaledForConversion)
-        applyStoredStepBeforeConversion(decoded, (double) storedStep_ * 32768.0);
-
-    playbackSampleRate_ = fileRate;
-    resampleReport_ = dcload::ResampleReport{};
-    if (willConvert && dcload::convertDecodedBuffer(decoded, fileRate, devRate,
-                                                    &resampleReport_))
-        playbackSampleRate_ = devRate;
-
-    try
-    {
-        memorySource_ = std::make_unique<Int16PreloadSource>(decoded);
-    }
-    catch (const std::bad_alloc&)
-    {
-        playbackSampleRate_ = 0.0;
-        engine_.releasePreloadBytes(bytes);
-        return false;
-    }
+    memorySource_       = std::move(song.held);
+    playbackSampleRate_ = song.converted ? devRate : fileRate;
 
     // checkAgainstReader guaranteed a 16-bit PCM decode, which the quantiser
     // always holds at 1/32768, so the adopt cannot fail; if it ever did, stream
@@ -2491,9 +2468,10 @@ bool TransportSource::tryPreloadIntoMemory()
 
     // The reservation was for heldFrames; charge what is really held (the
     // resampler's own length can differ by a frame) and give back the rest.
-    const int64_t held = memorySource_->bytesHeld();
+    const int64_t held = Int16PreloadSource::bytesFor(memorySource_->numFrames(), channels);
     if (held < bytes) engine_.releasePreloadBytes(bytes - held);
-    preloadedBytes_ = std::min(held, bytes);
+    memorySource_->samples()->charge(std::min(held, bytes));
+    engine_.preloadPacker().add(memorySource_->samples());
 
     return true;
 }
@@ -2506,11 +2484,9 @@ bool TransportSource::tryPreloadIntoMemory()
 //
 // BIT-IDENTICAL BY CONSTRUCTION, not by tolerance: the steps are the preload's
 // own -- the same formats (basic + .wem, as every engine registers), the same
-// decodeWholeReader, the same stored-step honouring, the same loadWillUpsample
-// gate, the same dcload::upsampleDecodedBuffer call and the same
-// Int16PreloadSource quantiser. What is written is EXACTLY what the preload
-// would hold, at 16 bits a sample: its int16 samples, plus its step in a dcps
-// chunk (DeviceRateWav.h). JUCE's 16-bit reader decodes those samples as
+// stored-step honouring and the same preload::decodeSong call. What is written
+// is EXACTLY what the preload would hold, at 16 bits a sample: its int16
+// samples, plus its step in a dcps chunk (DeviceRateWav.h). JUCE's 16-bit reader decodes those samples as
 // v/32768, which re-quantises to v at 1/32768 (the bit-exact round trip
 // Int16PreloadSource documents), and the open then adopts the stored step
 // (Int16PreloadSource::adoptStoredStep). So a loud master whose upsample
@@ -2554,29 +2530,16 @@ void convertFileForDevice(const juce::File& src, const juce::File& dst,
         return;
     }
 
-    juce::AudioBuffer<float> decoded;
-    if (! decodeWholeReader(*reader, channels, (int) frames, decoded))
+    const auto song = preload::decodeSong(*reader, channels, (int) frames, deviceRate,
+                                          (float) stored.decodeGain(), out.report,
+                                          preload::moreReaders(*reader, fm, [&src] { return src.createInputStream(); }));
+    if (song.held == nullptr || ! song.converted)
     {
-        out.error = "convert_for_device: decode failed";
+        out.error = "convert_for_device: decoding or converting failed";
         return;
     }
     reader.reset();
-
-    applyStoredStepBeforeConversion(decoded, stored.decodeGain());
-    if (! upsampleDecodedBuffer(decoded, fileRate, deviceRate, out.report))
-    {
-        out.error = "convert_for_device: rate conversion failed";
-        return;
-    }
-
-    std::unique_ptr<Int16PreloadSource> held;
-    try { held = std::make_unique<Int16PreloadSource>(decoded); }
-    catch (const std::bad_alloc&)
-    {
-        out.error = "convert_for_device: out of memory";
-        return;
-    }
-    decoded.setSize(0, 0);   // only the int16 copy is written
+    const auto& held = song.held;
 
     if (dst.exists() && ! dst.deleteFile())
     {
@@ -2659,9 +2622,9 @@ bool TransportSource::tryWireStreamingResampler(juce::PositionableAudioSource& i
 // (libvorbis state, the packet buffers), and a streamed reader is decoded on the
 // read-ahead thread INSIDE the lock the callback takes, so the callback would
 // wait on it. A WEM that cannot be preloaded is refused instead (requirePreload).
-bool TransportSource::wireReaderToTransport(bool requirePreload)
+bool TransportSource::wireReaderToTransport(bool requirePreload, const preload::OpenAgain& openAgain)
 {
-    const bool preloaded = tryPreloadIntoMemory();
+    const bool preloaded = tryPreloadIntoMemory(openAgain);
     if (! preloaded && requirePreload) return false;
 
     if (! preloaded)
@@ -2748,6 +2711,7 @@ bool TransportSource::wireReaderToTransport(bool requirePreload)
     const int channels = 2;
     stretcher_ = std::make_unique<RubberBandAudioSource>(transport_.get(), false, channels,
                                                         &engine_.stretchQualityFlag());
+    stretcher_->setSeekGate(engine_.seekGate());
     stretcher_->setBaseRatio(1.0);
 
     // Load thread. The device pointer would be a use-after-free waiting for a
@@ -2800,14 +2764,31 @@ void TransportSource::stop()
 
 void TransportSource::moveTransportTo(double seconds)
 {
+    moveOwnTransportTo(seconds);
+    // A grouped stem plays through the shared stem-group stretcher instead.
+    if (stretcherBypassed_.load(std::memory_order_relaxed)) engine_.resetStemGroupStretcher();
+}
+
+void TransportSource::setSeekTicket(uint32_t ticket) noexcept
+{
+    if (stretcher_) stretcher_->seekTicket().store(ticket, std::memory_order_relaxed);
+}
+
+bool TransportSource::seekInGroup(double seconds)
+{
+    if (transport_) moveOwnTransportTo(seconds);
+    seekGeneration_.fetch_add(1, std::memory_order_release);   // after the move, as in seekSeconds
+    return stretcherBypassed_.load(std::memory_order_relaxed);
+}
+
+void TransportSource::moveOwnTransportTo(double seconds)
+{
     // The move and the stretcher reset are ONE step (repositionInner). Before
     // JuceSharp #32 a transport seek never reached the stretcher at all: a
     // seek while slowed played out the pre-seek read-ahead first, and a
     // stretcher that had run could never hand back to the unity fast path.
     if (stretcher_) stretcher_->repositionInner([this, seconds] { transport_->setPosition(seconds); });
     else            transport_->setPosition(seconds);
-    // A grouped stem plays through the shared stem-group stretcher instead.
-    if (stretcherBypassed_.load(std::memory_order_relaxed)) engine_.resetStemGroupStretcher();
 }
 
 double TransportSource::getPositionSeconds() const

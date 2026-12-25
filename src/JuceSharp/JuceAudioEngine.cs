@@ -2352,11 +2352,39 @@ public sealed partial class JuceAudioEngine : IDisposable
         Check(NativeMethods.RenderToWav(srcPath, dstPath, tempo, semitones, sampleRate), "render_to_wav");
     }
 
-    /// <summary>Enumerate output devices using this engine's live AudioDeviceManager.</summary>
+    /// <summary>Lists the output devices, with the numbers of the open one. Opens no driver and doesn't wait for one that is being opened.</summary>
     public IReadOnlyList<JuceAudioDevice> EnumerateOutputDevicesLive() => EnumerateLive(isInput: false);
 
-    /// <summary>Enumerate input devices using this engine's live AudioDeviceManager.</summary>
+    /// <summary>Lists the input devices, with the numbers of the open one. Opens no driver and doesn't wait for one that is being opened.</summary>
     public IReadOnlyList<JuceAudioDevice> EnumerateInputDevicesLive()  => EnumerateLive(isInput: true);
+
+    /// <summary>
+    /// Moves every source to <paramref name="position"/> between two audio blocks
+    /// (<c>dca_engine_seek_sources</c>), and starts them there when <paramref name="play"/> is
+    /// true. With one <see cref="JuceAudioSource.Seek"/> per source an audio block can run in
+    /// the middle, and stems then stay one block apart until the next seek.
+    /// </summary>
+    /// <param name="sources">Sources of this engine, such as a song and its stems.</param>
+    /// <param name="position">Target position from the start of the files.</param>
+    /// <param name="play">False leaves playing sources playing and stopped ones stopped.</param>
+    public void SeekTogether(IReadOnlyList<JuceAudioSource> sources, TimeSpan position, bool play)
+    {
+        if (sources.Count == 0) return;
+        var handles = new nint[sources.Count];
+        var pinned = 0;
+        var h = Acquire();
+        try
+        {
+            for (; pinned < handles.Length; pinned++) handles[pinned] = sources[pinned].AcquireForEngineCall();
+            Check(NativeMethods.EngineSeekSources(h, handles, handles.Length, position.TotalSeconds, play ? 1 : 0),
+                "engine_seek_sources");
+        }
+        finally
+        {
+            while (pinned > 0) sources[--pinned].ReleaseForEngineCall();
+            Release();
+        }
+    }
 
     private IReadOnlyList<JuceAudioDevice> EnumerateLive(bool isInput)
     {
@@ -2367,7 +2395,8 @@ public sealed partial class JuceAudioEngine : IDisposable
             var (buffer, actual) = CountedReads.Read<NativeMethods.DcaDeviceInfo>(
                 (NativeMethods.DcaDeviceInfo[]? buf, int cap, out int n) => isInput
                     ? NativeMethods.EngineEnumerateInputs (h, buf, cap, out n)
-                    : NativeMethods.EngineEnumerateOutputs(h, buf, cap, out n));
+                    : NativeMethods.EngineEnumerateOutputs(h, buf, cap, out n),
+                CountedReads.DeviceCapacity);
             if (actual <= 0) return Array.Empty<JuceAudioDevice>();
             var list = new List<JuceAudioDevice>(actual);
             for (var i = 0; i < actual; i++) list.Add(JuceAudioDevice.FromNative(buffer[i]));
@@ -2423,7 +2452,8 @@ public sealed partial class JuceAudioEngine : IDisposable
         var (buffer, actual) = CountedReads.Read<NativeMethods.DcaDeviceInfo>(
             (NativeMethods.DcaDeviceInfo[]? buf, int cap, out int n) => isInput
                 ? NativeMethods.EnumerateInputDevices (buf, cap, out n)
-                : NativeMethods.EnumerateOutputDevices(buf, cap, out n));
+                : NativeMethods.EnumerateOutputDevices(buf, cap, out n),
+            CountedReads.DeviceCapacity);
         if (actual <= 0) return Array.Empty<JuceAudioDevice>();
         var list = new List<JuceAudioDevice>(actual);
         for (var i = 0; i < actual; i++) list.Add(JuceAudioDevice.FromNative(buffer[i]));

@@ -79,7 +79,7 @@ src/JuceSharp.Native/
 
 Nothing to download: ASIO is on by default on Windows and compiles against the
 ASIO headers **JUCE itself bundles** (`modules/juce_audio_devices/native/asio/`,
-since JUCE 8.0.15; ASIO SDK 2.3 in JUCE 9.0.3), which Steinberg dual-licenses as proprietary or **GPLv3**.
+since JUCE 8.0.15; ASIO SDK 2.3 in JUCE 9.0.7), which Steinberg dual-licenses as proprietary or **GPLv3**.
 No Steinberg SDK is vendored here. `JUCE_ASIO_USE_EXTERNAL_SDK`
 stays at JUCE's default of 0. `EngineSurfaceCoverageTests.Windows_build_registers_the_ASIO_host_type`
 fails if a Windows build ever loses the ASIO host type.

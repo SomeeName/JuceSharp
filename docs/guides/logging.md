@@ -82,7 +82,7 @@ crashes.
 
 ```csharp
 Console.WriteLine(JuceAudioEngine.NativeVersion);
-// → "JuceSharp.Native 1.0.0 (ABI 47, JUCE 9.0.3)"   ← numbers move with the tree
+// → "JuceSharp.Native 1.0.0 (ABI 47, JUCE 9.0.7)"   ← numbers move with the tree
 ```
 
 The version comes from the CMake project version, the ABI number from

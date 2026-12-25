@@ -71,8 +71,8 @@ song.Play();
 ## Building the native DLL
 
 Everything the binaries are built from is either in this repository or
-fetched by CMake `FetchContent` at a pinned tag (JUCE `9.0.3`, Rubber Band
-`v4.0.0`, NeuralAudio `v0.1.3`, and demucs.cpp at a pinned commit when that
+fetched by CMake `FetchContent` at a pinned tag (JUCE `9.0.7`, Rubber Band
+`v4.0.0`, NeuralAudio `v0.2.0`, and demucs.cpp at a pinned commit when that
 option is on), so a clean checkout plus the toolchain below rebuilds them.
 
 You need **Visual Studio 2022 or later** (Build Tools are enough) with the
@@ -107,7 +107,7 @@ rebuild it after any ABI bump or the engine constructor throws.
 
 Nothing to download: ASIO is on by default on Windows and compiles against the
 ASIO headers **JUCE itself bundles** (`modules/juce_audio_devices/native/asio/`,
-since JUCE 8.0.15; ASIO SDK 2.3 in JUCE 9.0.3), which Steinberg dual-licenses as proprietary or **GPLv3**.
+since JUCE 8.0.15; ASIO SDK 2.3 in JUCE 9.0.7), which Steinberg dual-licenses as proprietary or **GPLv3**.
 No Steinberg SDK is vendored here. `JUCE_ASIO_USE_EXTERNAL_SDK`
 stays at JUCE's default of 0. `EngineSurfaceCoverageTests.Windows_build_registers_the_ASIO_host_type`
 fails if a Windows build ever loses the ASIO host type.
@@ -176,7 +176,7 @@ Code coverage is collected via Coverlet — see the
   under the MIT licence ([`LICENSE`](./LICENSE)).
 * Every build of the native library — `juce_sharp.dll` and the sandboxed VST3
   host `juce_vst_host.exe` — statically links **JUCE 9**, which is licensed
-  under the AGPLv3 or a commercial JUCE licence (JUCE 9.0.3's `LICENSE.md`:
+  under the AGPLv3 or a commercial JUCE licence (JUCE 9.0.7's `LICENSE.md`:
   *"The JUCE Framework modules are dual-licensed under the AGPLv3 and the
   commercial JUCE licence"*); `juce_sharp.dll` also links **Rubber Band**
   (GPLv2 or later, or commercial) and the **ASIO SDK** headers JUCE bundles

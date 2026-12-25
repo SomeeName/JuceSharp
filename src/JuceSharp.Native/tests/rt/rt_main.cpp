@@ -15,8 +15,10 @@
 
 #include "AudioEngine.h"
 #include "NullAudioIODevice.h"
+#include "RubberBandAudioSource.h"
 #include "SeqlockClock.h"
 #include "SyncCall.h"
+#include "DeviceList.h"
 #include "DeviceSilenceWatch.h"
 #include "MidiOutputDevice.h"
 #include "dsp/DspModuleFactory.h"
@@ -318,6 +320,8 @@ public:
         cfg.input_channels  = inputChannels;
         std::strncpy(cfg.output_type_name, nulldev::kTypeName, sizeof(cfg.output_type_name) - 1);
         engine_->setRigIdleSleepForTest(rigIdleSleep);
+        // Scenarios count the bytes of loaded songs, so none may be packed meanwhile.
+        engine_->preloadPacker().setQuiet(std::chrono::hours(1));
         error_ = engine_->start(cfg).toStdString();
     }
 
@@ -4329,6 +4333,111 @@ void scenarioPreloadedSourceHoldsSixteenBitPcm()
     endScenario();
 }
 
+// #2214: a loaded song is packed in the background while it plays. Pins that
+//   (1) nothing is packed while it loads, and it holds less memory afterwards;
+//   (2) the callback plays on across the change, with no allocation, no lock and
+//       the same output as a second source that stays plain;
+//   (3) the preload budget gets the difference back, and closing the song the rest.
+void scenarioPreloadIsPackedWhilePlaying()
+{
+    beginScenario("RtPreloadIsPackedWhilePlaying");
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); endScenario(); return; }
+    const double devRate = fx.engine().currentSampleRate();
+    const auto blob = makeWavBlob(20.0, devRate > 0.0 ? (int) devRate : 48000, 220.0);
+    auto& packer = fx.engine().preloadPacker();
+    const int64_t budget = AudioEngine::preloadBudgetBytes();
+    {
+        TransportSource src(fx.engine());
+        const auto err = src.openMemory(blob.getData(), blob.getSize(), "wav");
+        if (err.isNotEmpty()) { fail("openMemory failed: " + err.toStdString()); endScenario(); return; }
+        const auto* held = src.preloadedSource();
+        if (held == nullptr) { fail("a 20 s file did not preload"); endScenario(); return; }
+        const int64_t plain = Int16PreloadSource::bytesFor(held->numFrames(), held->numChannels());
+        RT_CHECK(! held->samples()->isPacked() && src.preloadedBytes() == plain,
+                 "the song was packed while it loaded -- opening has to wait for that");
+
+        auto* dev = nulldev::manualDevice();
+        if (dev == nullptr) { fail("no manual null device"); endScenario(); return; }
+        const auto play = [&](int blocks, std::vector<float>& out)
+        {
+            for (int b = 0; b < blocks; ++b)
+            {
+                { dcrt::ScopedRtThread rt; nulldev::pump(1); }
+                const auto& left = dev->manualOutputBuffers()[0];
+                out.insert(out.end(), left.begin(), left.end());
+            }
+        };
+        // Once plain, for comparison. The same seek and block count both times.
+        std::vector<float> before, after;
+        before.reserve(4000000); after.reserve(4000000);
+        src.play();
+        fx.pumpWarm(8);
+        // Songs are packed on a thread that gives way to everything else, so on a busy
+        // PC this takes as long as it takes. The limit is only for a packer that hangs.
+        const auto giveUp = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+        int changedAt = -1;
+        const auto fromTheStart = [&](std::vector<float>& out, bool packing)
+        {
+            out.clear();
+            src.seekSeconds(1.0);
+            std::vector<float> settle;
+            settle.reserve(100000);
+            play(16, settle);
+            dcrt::reset();
+            dcrt::arm();
+            play(200, out);
+            if (packing) packer.setQuiet(std::chrono::milliseconds(0));
+            for (int k = 0; k < 400; ++k)
+            {
+                play(8, out);
+                if (packing) juce::Thread::sleep(1);
+                if (held->samples()->isPacked() && changedAt < 0) changedAt = k;
+            }
+            dcrt::disarm();
+            // Not done yet: it pauses, so that the change falls into the next pass.
+            if (packing) packer.setQuiet(std::chrono::hours(1));
+        };
+        fromTheStart(before, false);
+        RT_CHECK(! held->samples()->isPacked(), "packed too early, so there is nothing to compare with");
+        int passes = 0;
+        while (! held->samples()->isPacked() && std::chrono::steady_clock::now() < giveUp)
+        {
+            fromTheStart(after, true);
+            ++passes;
+            reportHeap("playing while the song is packed");
+            RT_CHECK(dcrt::allocCount() == 0, "the callback allocated " + std::to_string(dcrt::allocCount()) + " time(s)");
+            RT_CHECK(before == after, "the output changed while the song was packed");
+        }
+        RT_CHECK(held->samples()->isPacked(), "the song was never packed while it played");
+        packer.setQuiet(std::chrono::milliseconds(0));
+        RT_CHECK(packer.waitUntilDone(std::chrono::minutes(5)), "the plain samples were not freed");
+        note("changed after " + std::to_string(200 + 8 * changedAt) + " of 3400 blocks in pass " + std::to_string(passes));
+        float peak = 0.0f;
+        for (const float v : after) peak = std::max(peak, std::abs(v));
+        RT_CHECK(peak > 0.05f, "the song was not audible, so the comparison says nothing");
+
+        // And once more, all packed.
+        std::vector<float> packed;
+        packed.reserve(4000000);
+        fromTheStart(packed, false);
+        RT_CHECK(dcrt::allocCount() == 0, "a packed song allocates in the callback");
+        RT_CHECK(before == packed, "a packed song sounds different");
+
+        note("holds " + std::to_string(src.preloadedBytes()) + " bytes, " + std::to_string(plain) + " before");
+        RT_CHECK(src.preloadedBytes() == held->samples()->bytesHeld() && src.preloadedBytes() < plain / 8 * 7,
+                 "the budget is charged " + std::to_string(src.preloadedBytes()) + " bytes, held are "
+                 + std::to_string(held->samples()->bytesHeld()));
+        const int64_t rest = budget - src.preloadedBytes();
+        RT_CHECK(fx.engine().reservePreloadBytes(rest), "the budget did not get back what packing saved");
+        RT_CHECK(! fx.engine().reservePreloadBytes(4096), "the budget got back more than packing saved");
+        fx.engine().releasePreloadBytes(rest);
+    }
+    RT_CHECK(fx.engine().reservePreloadBytes(budget), "a closed packed song still counts against the budget");
+    fx.engine().releasePreloadBytes(budget);
+    endScenario();
+}
+
 // A .wem song is decoded into RAM on the load thread and NEVER streamed. Its
 // decoder allocates (libvorbis state, packet buffers), and a streamed reader is
 // decoded on the read-ahead thread inside the lock the callback takes, so the
@@ -8004,7 +8113,9 @@ void scenarioStemGroupChurn()
     // rather than hanging it. The ceiling used to be a BLOCK count, which is a
     // couple of seconds on a fast pump and arbitrarily little wall clock on a
     // starved box where the churn thread barely gets a core.
-    constexpr int kChunk = 2048;
+    // Small chunks: a block takes a few microseconds, and with many blocks per
+    // sleep the recorder is full before the fourth toggle has landed.
+    constexpr int kChunk = 64;
     constexpr int kWantToggles = 4;
     int kBlocks = 0;
     // The short sleep between chunks hands a starved box's core to the churn:
@@ -8397,6 +8508,160 @@ void scenarioXrunAbiContract()
              + " (was " + std::to_string(full.callbacks) + ")");
     RT_CHECK(afterReset.last_xrun_render_frame == -1 || afterReset.late_callbacks > 0,
              "reset left a stale last_xrun_render_frame behind");
+
+    dca_engine_destroy(eng);
+    setEnv(nulldev::kEnvVar, nullptr);
+    endScenario();
+}
+
+// ---------------------------------------------------------------------------
+// DotCharter #2213: the app lists the devices every 30 seconds. The message
+// thread draws the plug-in editors, so the scan must not wait for it, and it
+// must not refill the lists that an open on that thread is reading.
+// ---------------------------------------------------------------------------
+
+/// Knows a device only from the scan after it was plugged in.
+class PluggedLaterType final : public juce::AudioIODeviceType
+{
+public:
+    PluggedLaterType() : AudioIODeviceType("PluggedLater") {}
+    void scanForDevices() override { ++scans; listed_ = plugged ? juce::StringArray{ "Late" } : juce::StringArray{}; }
+    juce::StringArray getDeviceNames(bool) const override { return listed_; }
+    int getDefaultDeviceIndex(bool) const override { return 0; }
+    int getIndexOfDevice(juce::AudioIODevice*, bool) const override { return 0; }
+    bool hasSeparateInputsAndOutputs() const override { return false; }
+    juce::AudioIODevice* createDevice(const juce::String&, const juce::String&) override
+    { return new nulldev::NullAudioIODevice(true); }
+
+    std::atomic<int>  scans { 0 };
+    std::atomic<bool> plugged { false };
+
+private:
+    juce::StringArray listed_;
+};
+
+/// Counts the windows the calling thread creates while this lives. JUCE's WASAPI
+/// and DirectSound types create one each, for the timer that makes them unusable
+/// off the message thread (DeviceList.h).
+class WindowsCreated
+{
+public:
+#if defined(_WIN32)
+    WindowsCreated() : hook_(SetWindowsHookExW(WH_CBT, &onEvent, nullptr, GetCurrentThreadId())) { count() = 0; }
+    ~WindowsCreated() { UnhookWindowsHookEx(hook_); }
+    static int& count() { thread_local int n = 0; return n; }
+
+private:
+    static LRESULT CALLBACK onEvent(int code, WPARAM w, LPARAM l)
+    {
+        if (code == HCBT_CREATEWND) ++count();
+        return CallNextHookEx(nullptr, code, w, l);
+    }
+    const HHOOK hook_;
+#else
+    static int count() { return 0; }
+#endif
+};
+
+/// The lists of DeviceList.h against those of JUCE's own types, in JUCE's order.
+/// Message thread only.
+bool listsMatchJuce(bool isInput)
+{
+    juce::AudioDeviceManager manager;
+    juce::OwnedArray<juce::AudioIODeviceType> types;
+    manager.createAudioDeviceTypes(types);
+    const auto lists = listDevices(isInput);
+    if ((int) lists.size() != types.size()) return false;
+    for (int i = 0; i < types.size(); ++i)
+    {
+        types[i]->scanForDevices();
+        const auto& list = lists[(size_t) i];
+        if (list.typeName != types[i]->getTypeName() || list.names != types[i]->getDeviceNames(isInput)
+            || list.defaultIndex != types[i]->getDefaultDeviceIndex(isInput)) return false;
+        note(list.typeName.toStdString() + (isInput ? ", inputs: " : ", outputs: ") + std::to_string(list.names.size()));
+    }
+    return true;
+}
+
+void scenarioDeviceScan()
+{
+    beginScenario("RtDeviceScanLeavesTheMessageThreadAlone");
+    using namespace std::chrono_literals;
+    setEnv(nulldev::kEnvVar, "1");
+    setEnv(nulldev::kManualEnvVar, nullptr);
+
+    dca_engine_config cfg{};
+    cfg.sample_rate     = 48000;
+    cfg.buffer_frames   = 256;
+    cfg.output_channels = 2;
+    cfg.input_channels  = 2;
+    std::strncpy(cfg.output_type_name, nulldev::kTypeName, sizeof(cfg.output_type_name) - 1);
+    dca_engine_t eng = nullptr;
+    if (dca_engine_create(&cfg, &eng) != DCA_OK || eng == nullptr)
+    {
+        fail("dca_engine_create failed");
+        setEnv(nulldev::kEnvVar, nullptr);
+        endScenario();
+        return;
+    }
+    auto& manager = dca_rtcheck::engineForTest(eng)->deviceManager();
+
+    auto type = std::make_unique<PluggedLaterType>();
+    auto* later = type.get();
+    manager.addAudioDeviceType(std::move(type));
+    const int scansBefore = later->scans.load();
+
+    // This is the message thread, and it does nothing until the scan is done.
+    // The scan's own data is shared, because a scan that waits outlives this.
+    struct Scan
+    {
+        std::vector<dca_device_info> devices = std::vector<dca_device_info>(256);
+        int32_t outputs = 0, inputs = 0;
+        int windows = 0;
+        std::promise<bool> done;
+    };
+    const auto shared = std::make_shared<Scan>();
+    auto done = shared->done.get_future();
+    std::thread([shared, eng]
+    {
+        const WindowsCreated windows;
+        const auto in  = dca_engine_enumerate_input_devices(eng, nullptr, 0, &shared->inputs);
+        const auto out = dca_engine_enumerate_output_devices(eng, shared->devices.data(),
+                                                             (int32_t) shared->devices.size(), &shared->outputs);
+        shared->windows = windows.count();
+        shared->done.set_value(in == DCA_OK && out == DCA_OK);
+    }).detach();
+    if (done.wait_for(30s) != std::future_status::ready)
+    {
+        fail("a device scan waited for the message thread");   // the engine stays, the scan may still use it
+        setEnv(nulldev::kEnvVar, nullptr);
+        endScenario();
+        return;
+    }
+    RT_CHECK(done.get(), "a device list failed");
+    RT_CHECK(later->scans.load() == scansBefore, "a device scan refilled the lists an open reads");
+    RT_CHECK(shared->windows == 0, "a device scan off the message thread used JUCE types that have a timer");
+    for (const bool isInput : { false, true })
+        // A device that comes or goes between the two scans makes them differ once.
+        RT_CHECK(listsMatchJuce(isInput) || listsMatchJuce(isInput), "a device list is not the one JUCE has");
+
+    const auto& devices = shared->devices;
+    const int32_t outputs = shared->outputs, inputs = shared->inputs;
+    bool found = false;
+    for (int i = 0; i < std::min(outputs, (int32_t) devices.size()); ++i)
+        if (std::strcmp(devices[(size_t) i].type_name, nulldev::kTypeName) == 0)
+        {
+            found = devices[(size_t) i].default_sample_rate == 48000 && devices[(size_t) i].max_output_channels > 0;
+            note("open device: " + std::to_string(devices[(size_t) i].default_sample_rate) + " Hz, "
+                 + std::to_string(devices[(size_t) i].max_output_channels) + " outputs");
+        }
+    RT_CHECK(found, "the open device is not in the list with its rate and channels");
+    RT_CHECK(inputs > 0, "no input devices were listed");
+
+    // A device that was plugged in after the manager's own last scan opens.
+    manager.setCurrentAudioDeviceType("PluggedLater", true);
+    later->plugged = true;
+    RT_CHECK(dca_engine_reconfigure(eng, 48000, 256, "Late", "Late") == DCA_OK, "a device plugged in later did not open");
 
     dca_engine_destroy(eng);
     setEnv(nulldev::kEnvVar, nullptr);
@@ -14412,6 +14677,398 @@ void scenarioBoundedCallGivesUpAndSkips()
     endScenario();
 }
 
+/// Pairs of sources with opposite signs add up to silence as long as every one
+/// of them is at the same position. A block that ran in the middle of a seek
+/// would leave them one block apart, and that is loud.
+std::vector<std::unique_ptr<TransportSource>> sourcesWithOppositeSigns(Fixture& fx, int count, int seconds)
+{
+    juce::AudioBuffer<float> song(2, seconds * 48000);
+    juce::Random rng(2198);
+    for (int i = 0; i < song.getNumSamples(); ++i)
+        for (int c = 0; c < 2; ++c) song.setSample(c, i, (float) (rng.nextInt(4000) - 2000) / 32768.0f);
+    std::vector<std::unique_ptr<TransportSource>> sources;
+    for (int i = 0; i < count; ++i)
+    {
+        juce::MemoryBlock wav;
+        std::unique_ptr<juce::OutputStream> out = std::make_unique<juce::MemoryOutputStream>(wav, false);
+        auto writer = juce::WavAudioFormat().createWriterFor(out, juce::AudioFormatWriterOptions{}
+            .withSampleRate(48000.0).withNumChannels(2).withBitsPerSample(16));
+        if (writer == nullptr) { fail("no WAV writer"); return {}; }
+        writer->writeFromAudioSampleBuffer(song, 0, song.getNumSamples());
+        writer.reset();
+        song.applyGain(-1.0f);
+
+        sources.push_back(std::make_unique<TransportSource>(fx.engine()));
+        const auto err = sources.back()->openMemory(wav.getData(), wav.getSize(), "wav");
+        if (err.isNotEmpty()) { fail("openMemory failed: " + err.toStdString()); return {}; }
+    }
+    return sources;
+}
+
+void scenarioSeekSourcesTogether()
+{
+    beginScenario("RtSeekOfSeveralSourcesKeepsThemTogether");
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); endScenario(); return; }
+    const auto sources = sourcesWithOppositeSigns(fx, 8, 4);
+    if (sources.empty()) { endScenario(); return; }
+    std::vector<TransportSource*> all;
+    for (const auto& s : sources) all.push_back(s.get());
+    warmUpAndArm(fx);
+
+    std::atomic<bool> run{ true };
+    std::atomic<int>  seeks{ 0 };
+    std::thread control([&]
+    {
+        for (int i = 0; run.load(std::memory_order_acquire); ++i)
+        {
+            // The first one also starts them, while blocks are running.
+            fx.engine().seekSources(all.data(), (int) all.size(), 0.1 * (i % 20), i == 0);
+            seeks.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+    int blocks = 0;
+    float peak = 0.0f;
+    const Gathered g = gatherEvidence([&]
+    {
+        for (int i = 0; i < 64; ++i, ++blocks)
+        {
+            fx.pumpArmed(1);
+            peak = std::max(peak, fx.lastOutputPeak());
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }, [&] { return seeks.load(std::memory_order_relaxed) >= 2000 && blocks >= 2000; });
+    dcrt::disarm();
+    run.store(false, std::memory_order_release);
+    control.join();
+
+    note(std::to_string(seeks.load()) + " seeks of 8 sources over " + std::to_string(blocks)
+         + " blocks");
+    RT_CHECK(seeks.load() >= 200, "too few seeks landed" + g.why());
+    RT_CHECK(peak == 0.0f, "the sources came apart: their sum peaked at " + std::to_string(peak));
+    RT_CHECK(dcrt::allocCount() == 0, "a seek made the callback allocate");
+
+    // Without one source its partner is heard, so the sources do play and the
+    // probe hears a difference.
+    all[0]->pause();
+    fx.pumpWarm(8);
+    RT_CHECK(fx.lastOutputPeak() > 0.0f, "nothing plays, so silence proves nothing");
+    endScenario();
+}
+
+/// The seek thread stops in the middle of a seek of several sources, for as long
+/// as it likes. The callback goes on: only the sources of that seek are silent,
+/// and they stand still. `grouped` puts them behind the stem group's stretcher.
+void seekThreadThatStops(const char* name, bool grouped)
+{
+    beginScenario(name);
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); endScenario(); return; }
+    const auto sources = sourcesWithOppositeSigns(fx, 3, 20);
+    if (sources.empty()) { endScenario(); return; }
+    std::vector<TransportSource*> all;
+    for (const auto& s : sources) all.push_back(s.get());
+    if (grouped)
+        for (int i = 0; i < 2; ++i) fx.engine().setSourceStemGrouped(all[(size_t) i], true);
+    fx.engine().seekSources(all.data(), 3, 0.0, true);
+    warmUpAndArm(fx);
+
+    // 1 and 3 are the same song and 2 is its opposite. Together they are heard;
+    // while 1 is left out, 2 and 3 have to add up to silence.
+    auto& gate = fx.engine().seekGate();
+    const auto ticket = gate.nextTicket();
+    all[0]->setSeekTicket(ticket);
+    gate.close(ticket);
+    const double stopped = all[0]->getPositionSeconds(), goesOn = all[1]->getPositionSeconds();
+    float peak = 0.0f;
+    int silentBlocks = 0;
+    constexpr int blocks = 200;
+    for (int i = 0; i < blocks; ++i)
+    {
+        fx.pumpArmed(1);
+        peak = std::max(peak, fx.lastOutputPeak());
+        if (juce::exactlyEqual(fx.lastOutputPeak(), 0.0f)) ++silentBlocks;
+    }
+    RT_CHECK(silentBlocks == blocks, "the source that is being moved was heard: peak " + std::to_string(peak));
+    RT_CHECK(juce::exactlyEqual(all[0]->getPositionSeconds(), stopped), "a source ran on while it was left out");
+    RT_CHECK(all[1]->getPositionSeconds() > goesOn && all[2]->getPositionSeconds() > goesOn,
+             "a source that isn't part of the seek stood still");
+    RT_CHECK(juce::exactlyEqual(all[1]->getPositionSeconds(), all[2]->getPositionSeconds()),
+             "the sources that play on came apart");
+    gate.open();
+
+    // A block that leaves nothing out is heard.
+    fx.pumpArmed(1);
+    RT_CHECK(fx.lastOutputPeak() > 0.0f, "nothing plays, so silence proves nothing");
+
+    // Seeking one source again and again doesn't cost the others a single block.
+    {
+        const double before = all[1]->getPositionSeconds();
+        std::atomic<bool> run{ true };
+        std::atomic<int>  seeks{ 0 };
+        std::thread control([&]
+        {
+            while (run.load())
+            {
+                fx.engine().seekSources(all.data(), 1, 0.5, false);
+                seeks.fetch_add(1);
+                std::this_thread::yield();
+            }
+        });
+        int pumped = 0;
+        for (; pumped < 200 || (seeks.load() < 200 && pumped < 2000); ++pumped) fx.pumpArmed(1);
+        run.store(false);
+        control.join();
+        const double played = (all[1]->getPositionSeconds() - before) * 48000.0;
+        RT_CHECK(std::abs(played - (double) pumped * fx.blockSize()) < 1.0,
+                 "a source that isn't part of the seek lost blocks: " + std::to_string(played) + " frames in "
+                 + std::to_string(pumped) + " blocks");
+        RT_CHECK(seeks.load() >= 100, "too few seeks landed: " + std::to_string(seeks.load()));
+    }
+
+    // A callback in the middle of its block keeps the seek waiting, never the other
+    // way round, and a driver that never finishes a block can't hold the seek.
+    dcrt::disarm();
+    {
+        const SeekGate::Block hangs(gate);
+        fx.engine().seekSources(all.data(), 3, 1.0, false);
+        RT_CHECK(! gate.leavesOut(SeekGate::Ticket{ ticket + 1 }), "a block changed its mind about what it plays");
+    }
+    for (auto* s : all)
+        RT_CHECK(std::abs(s->getPositionSeconds() - 1.0) < 1.0e-3, "a seek beside a hanging callback moved nothing");
+    RT_CHECK(dcrt::allocCount() == 0, "leaving sources out made the callback allocate");
+    endScenario();
+}
+
+/// At 80 % the song has a stretcher of its own and the stems share one. A block in
+/// the middle of the seek must not fill the shared one while a stem is left out, or
+/// that stem comes in later than the song. With `allStems` false one stem stays.
+void seekWhileSlowed(const char* name, bool allStems)
+{
+    beginScenario(name);
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); endScenario(); return; }
+    const auto sources = sourcesWithOppositeSigns(fx, 3, 10);
+    if (sources.empty()) { endScenario(); return; }
+    std::vector<TransportSource*> all;
+    for (const auto& s : sources) all.push_back(s.get());
+    for (int i = 1; i < 3; ++i) fx.engine().setSourceStemGrouped(all[(size_t) i], true);
+    all[0]->setTempoFactor(0.8f);
+    fx.engine().setStemGroupTempo(0.8f);
+    fx.engine().seekSources(all.data(), 3, 0.0, true);
+    warmUpAndArm(fx);
+
+    constexpr int seeks = 200;
+    int apart = 0, during = 0;
+    double worst = 0.0;
+    for (int i = 0; i < seeks; ++i)
+    {
+        std::atomic<bool> done{ false };
+        std::thread control([&]
+        {
+            fx.engine().seekSources(all.data(), allStems ? 3 : 2, 0.1 * (i % 20), false);
+            done.store(true);
+        });
+        for (; ! done.load(); ++during) fx.pumpArmed(1);
+        control.join();
+        for (int b = 0; b < 4; ++b) fx.pumpArmed(1);
+        const double off = std::abs(all[0]->getPositionSeconds() - all[1]->getPositionSeconds());
+        worst = std::max(worst, off);
+        if (off > 1.0e-6) ++apart;
+    }
+    RT_CHECK(all[0]->getPositionSeconds() > 0.1 * ((seeks - 1) % 20) && fx.lastOutputPeak() > 0.0f,
+             "nothing plays after a seek, so equal positions prove nothing");
+    dcrt::disarm();
+    note(std::to_string(during) + " blocks ran during " + std::to_string(seeks) + " seeks");
+    RT_CHECK(during >= seeks, "too few blocks ran during the seeks");
+    RT_CHECK(apart == 0, "after " + std::to_string(apart) + " of " + std::to_string(seeks)
+             + " seeks the stem was up to " + std::to_string(worst * 1000.0) + " ms away from the song");
+    RT_CHECK(dcrt::allocCount() == 0, "a seek made the callback allocate");
+    endScenario();
+}
+
+/// What a song and four stems at 80 % sound like while they are looped, sought and
+/// the device restarts twice. With `packing` some are packed before the first
+/// restart, the others from there on, and all of them when the measuring starts.
+/// Everything else happens at the same blocks both times. False when it failed.
+bool playSlowedStems(bool packing, std::vector<float>& heard)
+{
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); return false; }
+    auto& engine = fx.engine();
+    auto& packer = engine.preloadPacker();
+    const auto packAll = [&]
+    {
+        packer.setQuiet(std::chrono::milliseconds(0));
+        const bool done = packer.waitUntilDone(std::chrono::minutes(5));
+        packer.setQuiet(std::chrono::hours(1));
+        return done;
+    };
+    auto sources = sourcesWithOppositeSigns(fx, 3, 6);
+    if (sources.empty()) return false;
+    if (packing && ! packAll()) { fail("the first songs were not packed"); return false; }
+    auto later = sourcesWithOppositeSigns(fx, 2, 6);
+    if (later.empty()) return false;
+    for (auto& s : later) sources.push_back(std::move(s));
+
+    std::vector<TransportSource*> all;
+    for (const auto& s : sources) all.push_back(s.get());
+    const int count = (int) all.size();
+    const auto packedSongs = [&]
+    {
+        int n = 0;
+        for (const auto* s : all)
+        {
+            const auto& samples = *s->preloadedSource()->samples();
+            const auto plain = Int16PreloadSource::bytesFor(samples.frames(), samples.channels());
+            n += samples.isPacked() && samples.bytesHeld() < plain / 8 * 7 ? 1 : 0;
+        }
+        return n;
+    };
+    for (int i = 0; i < count; ++i)
+    {
+        if (! all[(size_t) i]->isPreloaded()) { fail("a song of 6 s did not preload"); return false; }
+        all[(size_t) i]->setVolume(0.3f + 0.15f * (float) i);   // or they would cancel out
+        if (i > 0) engine.setSourceStemGrouped(all[(size_t) i], true);
+    }
+    all[0]->setTempoFactor(0.8f);
+    engine.setStemGroupTempo(0.8f);
+    engine.seekSources(all.data(), count, 0.0, true);
+
+    const auto play = [&](int blocks)
+    {
+        for (int b = 0; b < blocks; ++b)
+        {
+            fx.pumpArmed(1);
+            for (const auto& ch : nulldev::manualDevice()->manualOutputBuffers()) heard.insert(heard.end(), ch.begin(), ch.end());
+        }
+    };
+    const auto restart = [&](int blockSize)
+    {
+        juce::AudioDeviceManager::AudioDeviceSetup setup;
+        engine.deviceManager().getAudioDeviceSetup(setup);
+        setup.bufferSize = blockSize;
+        const auto err = engine.deviceManager().setAudioDeviceSetup(setup, true);
+        if (err.isNotEmpty() || nulldev::manualDevice() == nullptr) { fail("could not reopen the null device: " + err.toStdString()); return false; }
+        return true;
+    };
+    const auto measure = [&](const std::string& when)
+    {
+        play(kWarmupBlocks);
+        RT_CHECK(packedSongs() == (packing ? count : 0), when + ": " + std::to_string(packedSongs()) + " songs are packed");
+        dcrt::reset();
+        dcrt::arm();
+        const size_t from = heard.size();
+        play(100);
+        // A loop is a seek back to its start.
+        int rounds = 0;
+        engine.seekSources(all.data(), count, 2.0, false);
+        for (int b = 0; rounds < 6 && b < 2000; ++b)
+        {
+            play(1);
+            if (all[0]->getPositionSeconds() < 2.3) continue;
+            engine.seekSources(all.data(), count, 2.0, false);
+            ++rounds;
+        }
+        RT_CHECK(rounds == 6, when + ": the loop went round " + std::to_string(rounds) + " times only");
+        for (int i = 0; i < 60; ++i)
+        {
+            engine.seekSources(all.data(), count, 0.137 * ((i * 7) % 30), false);
+            play(1 + i % 12);
+        }
+        dcrt::disarm();
+        reportHeap(when.c_str());
+        RT_CHECK(dcrt::allocCount() == 0, when + ": the callback allocated " + std::to_string(dcrt::allocCount()) + " time(s)");
+        float peak = 0.0f;
+        for (size_t i = from; i < heard.size(); ++i) peak = std::max(peak, std::abs(heard[i]));
+        RT_CHECK(peak > 0.01f, when + ": nothing is heard, so the comparison says nothing");
+    };
+
+    play(kWarmupBlocks);
+    RT_CHECK(packedSongs() == (packing ? 3 : 0), "the first restart needs packed and plain songs together");
+    if (packing) packer.setQuiet(std::chrono::milliseconds(0));
+    if (! restart(512)) return false;
+    if (packing && ! packAll()) { fail("the songs were not packed after the restart"); return false; }
+    measure("after a restart during the packing");
+    if (! restart(256)) return false;
+    measure("after a restart with packed songs");
+    return true;
+}
+
+/// #2214: packed songs behind the stretchers, sample for sample like plain ones.
+void scenarioPackedStemsSlowedAndLooped()
+{
+    beginScenario("RtPackedStemsSlowedLoopedSoughtAndRestarted");
+    std::vector<float> plain, packed;
+    if (playSlowedStems(false, plain) && playSlowedStems(true, packed))
+    {
+        note(std::to_string(plain.size()) + " samples compared");
+        RT_CHECK(plain == packed, "packed songs sound different");
+    }
+    endScenario();
+}
+
+void scenarioSeekSlowedStems()     { seekWhileSlowed("RtSeekOfAllSlowedStemsStartsThemWithTheSong", true); }
+void scenarioSeekSomeSlowedStems() { seekWhileSlowed("RtSeekOfSomeSlowedStemsStartsThemWithTheSong", false); }
+
+/// The seek holds the stretcher's lock while it moves a source. A block that leaves
+/// the source out has to come back without that lock.
+void scenarioLeftOutSourceNeedsNoLock()
+{
+    beginScenario("RtLeftOutSourceNeedsNoLock");
+    juce::ToneGeneratorAudioSource tone;
+    struct Inner : juce::PositionableAudioSource
+    {
+        explicit Inner(juce::AudioSource& s) : source(s) {}
+        void prepareToPlay(int n, double sr) override { source.prepareToPlay(n, sr); }
+        void releaseResources() override {}
+        void getNextAudioBlock(const juce::AudioSourceChannelInfo& info) override { ++reads; source.getNextAudioBlock(info); }
+        void setNextReadPosition(juce::int64) override {}
+        juce::int64 getNextReadPosition() const override { return 0; }
+        juce::int64 getTotalLength() const override { return 1 << 30; }
+        bool isLooping() const override { return false; }
+        juce::AudioSource& source;
+        int reads = 0;
+    } inner(tone);
+    RubberBandAudioSource source(&inner, false, 2);
+    SeekGate gate;
+    source.setSeekGate(gate);
+    source.prepareToPlay(256, 48000.0);
+
+    juce::AudioBuffer<float> buffer(2, 256);
+    const auto pull = [&]
+    {
+        for (int c = 0; c < 2; ++c) juce::FloatVectorOperations::fill(buffer.getWritePointer(c), 1.0f, 256);
+        const SeekGate::Block block(gate);
+        source.getNextAudioBlock({ &buffer, 0, 256 });
+    };
+    pull();
+    RT_CHECK(inner.reads == 1 && buffer.getMagnitude(0, 256) > 0.0f, "the source doesn't play, so silence proves nothing");
+
+    const auto ticket = gate.nextTicket();
+    source.seekTicket().store(ticket);
+    gate.close(ticket);
+    std::atomic<bool> back{ false };
+    std::thread callback;
+    source.repositionInner([&]
+    {
+        callback = std::thread([&] { pull(); back.store(true); });
+        for (int i = 0; i < 2000 && ! back.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        RT_CHECK(back.load(), "a left-out source waited for the seek's lock");
+    });
+    callback.join();
+    RT_CHECK(inner.reads == 1, "a left-out source was read, so its position ran on");
+    RT_CHECK(juce::exactlyEqual(buffer.getMagnitude(0, 256), 0.0f), "a left-out source was heard");
+    gate.open();
+    pull();
+    RT_CHECK(inner.reads == 2 && buffer.getMagnitude(0, 256) > 0.0f, "the source stayed silent after the seek");
+    endScenario();
+}
+
+void scenarioSeekThreadStops() { seekThreadThatStops("RtSeekThatStopsLeavesOnlyItsSourcesOut", false); }
+void scenarioSeekThreadStopsStemGroup() { seekThreadThatStops("RtSeekThatStopsLeavesOnlyItsStemsOut", true); }
+
 /// DotCharter #1340: the engine closes an ASIO device whose callbacks stopped,
 /// before JUCE's 500 ms reset timer reloads a driver whose hardware is gone.
 void scenarioDeviceSilenceWatch()
@@ -16640,6 +17297,16 @@ int main(int argc, char** argv)
     // DotCharter #1340 (bounded reopen wait, ASIO silence watch), appended last.
     run("RtBoundedCallGivesUpRefusesAndSkips",                  &scenarioBoundedCallGivesUpAndSkips);
     run("RtDeviceSilenceWatchClosesOnlyAStoppedDevice",         &scenarioDeviceSilenceWatch);
+    // DotCharter #2213 (the regular device scan), appended last.
+    run("RtDeviceScanLeavesTheMessageThreadAlone",              &scenarioDeviceScan);
+    run("RtSeekOfSeveralSourcesKeepsThemTogether",              &scenarioSeekSourcesTogether);
+    run("RtSeekThatStopsLeavesOnlyItsSourcesOut",               &scenarioSeekThreadStops);
+    run("RtSeekThatStopsLeavesOnlyItsStemsOut",                 &scenarioSeekThreadStopsStemGroup);
+    run("RtLeftOutSourceNeedsNoLock",                           &scenarioLeftOutSourceNeedsNoLock);
+    run("RtSeekOfAllSlowedStemsStartsThemWithTheSong",          &scenarioSeekSlowedStems);
+    run("RtSeekOfSomeSlowedStemsStartsThemWithTheSong",         &scenarioSeekSomeSlowedStems);
+    run("RtPreloadIsPackedWhilePlaying",                        &scenarioPreloadIsPackedWhilePlaying);
+    run("RtPackedStemsSlowedLoopedSoughtAndRestarted",          &scenarioPackedStemsSlowedAndLooped);
 
     // --- meta: the run-list ORDER -----------------------------------------
     // Runs under `--only` as well, unlike the two meta-assertions below: it

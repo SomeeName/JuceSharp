@@ -9,7 +9,7 @@ and will refuse a mismatched `juce_sharp.dll`.
 
 | Version | Supported |
 |---|---|
-| `main` (currently 1.6.0, ABI v54) | ✅ |
+| `main` (currently 1.7.0, ABI v55) | ✅ |
 | Anything older | ❌ — upgrade |
 
 ## Reporting a vulnerability

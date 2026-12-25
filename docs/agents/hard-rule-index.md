@@ -24,7 +24,7 @@ One entry per invariant / ABI wave. Read the entry for the area you touch; each 
 
 - **ABI v43 does the load-time UPSAMPLE once, into a file (DotCharter #435):**
   `dca_convert_audio_for_device` writes a song at the device rate with the
-  preload's OWN decode, `upsampleDecodedBuffer` and `Int16PreloadSource`
+  preload's OWN decode (`src/PreloadDecode.h`) and `Int16PreloadSource`
   quantiser, and stores EXACTLY what the preload holds: int16 samples plus the
   preload step in a `dcps` WAV chunk (`src/DeviceRateWav.h`) -- always 16-bit,
   nothing when the load would not convert. Every open honours the step (preload
@@ -46,6 +46,11 @@ One entry per invariant / ABI wave. Read the entry for the area you touch; each 
   device name gets 0 names) on the message thread; a device with one active output
   renders a two-wide bus into preallocated buffers and writes `(L + R) / 2`.
   `AbiV49Tests`, `RtMonoOutputFoldsLAndRWithoutAllocating`. → `native-engine-abi.md`
+
+- **ABI v55: seek a song and its stems with `dca_engine_seek_sources`,** never
+  source by source: a block in the middle leaves them one block apart. The callback
+  never waits for the seek; it leaves the moving sources out (`SeekGate`).
+  `RtSeekOfSeveralSourcesKeepsThemTogether`, `AbiV55Tests`. → `native-engine-abi.md`
 
 - **ABI v54: stretcher latency:** `dca_source_get_stretcher_latency_samples` is
   the audio still inside Rubber Band (output samples), on top of the read-ahead

@@ -80,6 +80,10 @@ public:
     /// Delay this converter adds, in INPUT samples.
     int latencyInSamples() const { return half_ - 1; }
 
+    /// Input samples this converter keeps back before and while it runs. After
+    /// N of them it has produced more than (N - heldBack()) / ratio() samples.
+    int heldBack() const { return 2 * half_; }
+
     /// Input samples consumed per output sample.
     double ratio() const { return ratio_; }
 

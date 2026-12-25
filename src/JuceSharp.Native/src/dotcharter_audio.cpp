@@ -9,6 +9,7 @@
 #include "RubberBandAudioSource.h"
 #include "StemSeparator.h"
 #include "AbiArgs.h"
+#include "AsioScanLines.h"
 #include "SyncCall.h"
 #include "Utf8Truncate.h"
 #include "wem/WemAudioFormat.h"
@@ -365,9 +366,13 @@ struct JuceLogForwarder final : public juce::Logger
 {
     void logMessage(const juce::String& message) override
     {
+        if (asioScans_.isRepeat(message)) return;
         const auto level = message.startsWith("ASIO:") ? DCA_LOG_INFO : DCA_LOG_DEBUG;
         emitLog(level, ("[juce] " + message).toRawUTF8());
     }
+
+private:
+    dotcharter::AsioScanLines asioScans_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1304,6 +1309,15 @@ DCA_API dca_status DCA_CALL dca_engine_reconfigure(
                 setup.outputDeviceName = juce::String::fromUTF8(output_device_id);
             if (input_device_id != nullptr && input_device_id[0] != '\0')
                 setup.inputDeviceName  = juce::String::fromUTF8(input_device_id);
+
+            // The device may have been plugged in after this manager's last scan.
+            if (auto* type = dm.getCurrentDeviceTypeObject())
+            {
+                const auto unknown = [type](const juce::String& name, bool isInput)
+                    { return name.isNotEmpty() && ! type->getDeviceNames(isInput).contains(name, true); };
+                if (unknown(setup.outputDeviceName, false) || unknown(setup.inputDeviceName, true))
+                    type->scanForDevices();
+            }
 
             err = dm.setAudioDeviceSetup(setup, true);
             if (err.isNotEmpty())
@@ -2407,6 +2421,8 @@ DCA_API dca_status DCA_CALL dca_engine_enumerate_output_devices(dca_engine_t han
     if (!out_count) return DCA_ERR_INVALID_ARG;
     auto* e = reinterpret_cast<Engine*>(handle);
     if (!e) { *out_count = 0; return DCA_ERR_INVALID_ARG; }
+    // On the caller's thread: the message thread draws the plug-in editors, and
+    // the app scans every 30 seconds.
     *out_count = e->impl.enumerateOutputDevicesLive(devs, cap);
     return DCA_OK;
 });
@@ -4031,6 +4047,24 @@ DCA_API dca_status DCA_CALL dca_source_seek_seconds(dca_source_t s, double secon
     p->transport->seekSeconds(seconds);
     return DCA_OK;
 }
+DCA_API dca_status DCA_CALL dca_engine_seek_sources(dca_engine_t engine, const dca_source_t* sources, int32_t count,
+                                                    double seconds, int32_t play)
+{
+    auto* e = reinterpret_cast<Engine*>(engine);
+    if (!e || !sources || count < 1 || !dcabi::finite(seconds)) return DCA_ERR_INVALID_ARG;
+    return guard("dca_engine_seek_sources", [&]() -> dca_status
+    {
+        std::vector<dotcharter::TransportSource*> transports((size_t) count);
+        for (int32_t i = 0; i < count; ++i)
+        {
+            auto* p = reinterpret_cast<Source*>(sources[i]);
+            if (!p || !p->transport || !p->transport->belongsTo(e->impl)) return DCA_ERR_INVALID_ARG;
+            transports[(size_t) i] = p->transport.get();
+        }
+        e->impl.seekSources(transports.data(), count, seconds, play != 0);
+        return DCA_OK;
+    });
+}
 
 // A dead source answered "0.0 seconds, DCA_OK" here until 0.48: a plausible
 // number, not an error, from the two exports a playhead is built out of. The
@@ -4130,10 +4164,11 @@ DCA_API dca_status DCA_CALL dca_source_get_preload_digest(dca_source_t s, uint64
         mix64((uint64_t) held->numFrames());
         for (int ch = 0; ch < held->numChannels(); ++ch)
         {
-            const int16_t* x = held->channelSamples(ch);
+            std::vector<int16_t> x((size_t) held->numFrames());
+            held->samples()->copy(ch, 0, held->numFrames(), x.data());
             for (int i = 0; i < held->numFrames(); ++i)
             {
-                const auto u = (uint16_t) x[i];
+                const auto u = (uint16_t) x[(size_t) i];
                 mix((uint8_t) (u & 0xFF));
                 mix((uint8_t) (u >> 8));
             }

@@ -449,6 +449,14 @@ void RubberBandAudioSource::setPitchSemitones(float st) noexcept
 
 void RubberBandAudioSource::getNextAudioBlock(const juce::AudioSourceChannelInfo& info)
 {
+    // BEFORE the lock below, which the seek that moves this source holds. Nothing
+    // is read, so the position stands still.
+    if (seekGate_ != nullptr && seekGate_->leavesOut(seekTicket_))
+    {
+        if (info.buffer != nullptr) info.clearActiveBufferRegion();
+        return;
+    }
+
     // AUDIO THREAD, once per source per block — including the bypass and
     // unity fast paths below, which is why the RT gate measures this one.
     DCA_RT_LOCK_GUARD(stretcherMutex_, "stretcherMutex");
@@ -485,13 +493,7 @@ void RubberBandAudioSource::getNextAudioBlock(const juce::AudioSourceChannelInfo
     // takes ResamplingAudioSource's lock and, when streaming,
     // BufferingAudioSource's); draining the stretcher with a final process()
     // flushes its zero padding after the real audio, a dropout.
-    const double base  = baseRatio_  .load(std::memory_order_relaxed);
-    const float  tempo = tempoFactor_.load(std::memory_order_relaxed);
-    const float  pitch = pitchScale_ .load(std::memory_order_relaxed);
-    const bool   unity = std::abs(base - 1.0) < 1.0e-6
-                      && std::abs(tempo - 1.0f) < 1.0e-4f
-                      && std::abs(pitch - 1.0f) < 1.0e-4f;
-    if (unity && ! stretching_)
+    if (atUnity() && ! stretching_)
     {
         // Nothing is being fed to the stretcher on this path, so there is no
         // read-ahead to compensate for.
@@ -511,6 +513,13 @@ void RubberBandAudioSource::getNextAudioBlock(const juce::AudioSourceChannelInfo
     // Publish for the position poll, which must never touch stretcher_ itself.
     const int avail = stretcher_->available();
     publishReadAhead(avail > 0 ? avail : 0, stretcherLatencyLocked(avail > 0 ? avail : 0));
+}
+
+bool RubberBandAudioSource::atUnity() const noexcept
+{
+    return std::abs(baseRatio_  .load(std::memory_order_relaxed) - 1.0)  < 1.0e-6
+        && std::abs(tempoFactor_.load(std::memory_order_relaxed) - 1.0f) < 1.0e-4f
+        && std::abs(pitchScale_ .load(std::memory_order_relaxed) - 1.0f) < 1.0e-4f;
 }
 
 int RubberBandAudioSource::staleResamplerOutputLocked() const

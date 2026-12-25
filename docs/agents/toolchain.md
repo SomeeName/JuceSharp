@@ -23,3 +23,8 @@ release; configure now FAILS when the JUCE sources are not the `JUCE_TAG`
 version (the check follows `FetchContent_MakeAvailable(JUCE)`). After a
 `JUCE_TAG` bump, clear that cache entry (or delete `build/`) and let JUCE be
 fetched fresh; only point it at a copy that is already the new tag.
+JUCE gets one patch after the fetch, `cmake/patch_juce_asio_scan.cmake`: the ASIO
+scan opens a driver's registry key directly instead of walking every class id. A
+copy given by `FETCHCONTENT_SOURCE_DIR_JUCE` or `JUCE_DIR` isn't patched, and
+configure says so when the patch is missing. A `JUCE_TAG` bump that changes the
+patched function fails at configure: compare the new code with the patch.

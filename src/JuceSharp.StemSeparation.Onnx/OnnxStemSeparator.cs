@@ -453,9 +453,7 @@ public sealed class OnnxStemSeparator : IDisposable
 
         log?.Invoke($"{label} ONNX: resampling input {sampleRate} → {modelRate} Hz (Lanczos-8).");
         var input = SampleRateConverter.Resample(interleavedStereo, 2, sampleRate, modelRate);
-        var stems = predictAtModelRate(input);
-
-        return ResampleStemsBack(stems, modelRate, sampleRate, interleavedStereo.Length / 2, label, log);
+        return ResampleStemsBack(predictAtModelRate(input).ToArray(), modelRate, sampleRate, interleavedStereo.Length / 2, label, log);
     }
 
     /// <summary>
@@ -466,36 +464,54 @@ public sealed class OnnxStemSeparator : IDisposable
     /// is exactly how the next fix lands in one of two copies. Internal so the
     /// length contract is testable without a model.</para>
     /// </summary>
-    /// <param name="stems">Stems at <paramref name="modelRate"/>.</param>
+    /// <param name="stems">Stems at <paramref name="modelRate"/>. Emptied while they are
+    /// converted, so that the memory of a finished one can be used for the next.</param>
     /// <param name="modelRate">Rate the stems are at.</param>
     /// <param name="sampleRate">Rate the caller wants back.</param>
     /// <param name="frames">The MIX's frame count; every stem is fitted to it.</param>
     /// <param name="label">Driver name, for the log line.</param>
     /// <param name="log">Optional log sink.</param>
+    /// <param name="resample">The converter, for tests.</param>
     internal static IReadOnlyList<OnnxStemBuffer> ResampleStemsBack(
-        IReadOnlyList<(string Name, float[] Stereo)> stems,
-        int modelRate, int sampleRate, int frames, string label, Action<string>? log)
+        (string Name, float[] Stereo)[] stems,
+        int modelRate, int sampleRate, int frames, string label, Action<string>? log,
+        Func<float[], float[]>? resample = null)
     {
-        var results = new OnnxStemBuffer[stems.Count];
+        var results = new OnnxStemBuffer[stems.Length];
         if (modelRate == sampleRate)
         {
-            for (var i = 0; i < stems.Count; i++)
+            for (var i = 0; i < stems.Length; i++)
                 results[i] = new OnnxStemBuffer(stems[i].Name, FitToFrames(stems[i].Stereo, frames), sampleRate);
             return results;
         }
 
         var swResample = System.Diagnostics.Stopwatch.StartNew();
-        // Stem post-resamples are embarrassingly parallel — one O(N·Lobes) pass
-        // each. Doing them sequentially was the visible 90→92% stall in the UI
-        // on 6-stem models (~50 s on a 3:30 song).
-        Parallel.For(0, stems.Count, i =>
+        // One stem after the other: each conversion uses all CPUs by itself, and six at
+        // once would hold every stem at both rates, about 1.3 GB for a five-minute song.
+        resample ??= stem => SampleRateConverter.Resample(stem, 2, modelRate, sampleRate);
+        for (var i = 0; i < stems.Length; i++)
         {
-            var back = SampleRateConverter.Resample(stems[i].Stereo, 2, modelRate, sampleRate);
-            results[i] = new OnnxStemBuffer(stems[i].Name, FitToFrames(back, frames), sampleRate);
-        });
+            // Without this the finished stem stays in memory until long after the last one.
+            // It runs in the background and pauses the app for under a millisecond.
+            if (i > 0) GC.Collect(2, GCCollectionMode.Forced, blocking: false);
+            results[i] = TakeAndResample(stems, i, sampleRate, frames, resample);
+        }
         swResample.Stop();
-        log?.Invoke($"{label} post-resample: {swResample.ElapsedMilliseconds}ms ({stems.Count} stems).");
+        log?.Invoke($"{label} post-resample: {swResample.ElapsedMilliseconds}ms ({stems.Length} stems).");
         return results;
+    }
+
+    /// <summary>
+    /// Converts one stem and takes it out of <paramref name="stems"/>. A method of its own,
+    /// because in unoptimised code a local of the loop would hold the stem until the next round.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static OnnxStemBuffer TakeAndResample(
+        (string Name, float[] Stereo)[] stems, int index, int sampleRate, int frames, Func<float[], float[]> resample)
+    {
+        var (name, stereo) = stems[index];
+        stems[index] = default;
+        return new OnnxStemBuffer(name, FitToFrames(resample(stereo), frames), sampleRate);
     }
 
     /// <summary>A round trip through two rounded frame counts can land one

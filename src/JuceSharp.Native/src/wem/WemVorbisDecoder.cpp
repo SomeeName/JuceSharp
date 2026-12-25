@@ -7,6 +7,7 @@
 
 #include "WemVorbisDecoder.h"
 #include "WemVorbisCommon.h"
+#include "../DecodeThreads.h"
 
 // JUCE compiles its bundled libogg/libvorbis inside juce_audio_formats, with
 // ogg.h at global scope and the vorbis headers inside juce::OggVorbisNamespace
@@ -28,6 +29,7 @@ namespace juce::OggVorbisNamespace
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
  #include <xmmintrin.h>
@@ -1019,13 +1021,22 @@ void WemVorbisDecoder::startBatch(Batch& b, size_t first, bool async)
 #endif
     // Synchronous: segment 0 runs on the caller, which would only wait anyway.
     const size_t firstThreaded = async ? 0 : 1;
+    // Each worker gives its place back as soon as its segment is done. The batch
+    // is only joined at the next read, and a host may never read again.
+    auto& threads = dotcharter::DecodeThreads::shared();
+    const size_t places = (size_t) threads.take((int) (n - firstThreaded));
     for (size_t i = firstThreaded; i < n; ++i)
     {
         Lane* lane = lanes_[i].get();
         Segment* seg = &b.segments[i];
+        if (i - firstThreaded >= places)
+        {
+            decodeSegment(*lane, *seg);   // other songs have the threads: decode it here
+            continue;
+        }
         try
         {
-            b.workers.emplace_back([this, lane, seg
+            b.workers.emplace_back([this, lane, seg, &threads
 #if DCWEM_HAS_MXCSR
                                     , csr
 #endif
@@ -1034,10 +1045,12 @@ void WemVorbisDecoder::startBatch(Batch& b, size_t first, bool async)
                 _mm_setcsr(csr);
 #endif
                 decodeSegment(*lane, *seg);
+                threads.leave();
             });
         }
         catch (...)
         {
+            threads.leave();
             decodeSegment(*lane, *seg);   // no thread to be had: decode it here
         }
     }

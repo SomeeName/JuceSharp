@@ -98,7 +98,8 @@ public static class JuceDeviceCatalog
     {
         var (buf, actual) = Interop.CountedReads.Read<Interop.NativeMethods.DcaDeviceInfo>(
             (Interop.NativeMethods.DcaDeviceInfo[]? b, int cap, out int n)
-                => Interop.NativeMethods.EnumerateHostDevices(typeName, isInput ? 1 : 0, b, cap, out n));
+                => Interop.NativeMethods.EnumerateHostDevices(typeName, isInput ? 1 : 0, b, cap, out n),
+            Interop.CountedReads.DeviceCapacity);
         if (actual <= 0)
             return Array.Empty<JuceAudioDevice>();
         var list = new List<JuceAudioDevice>(actual);

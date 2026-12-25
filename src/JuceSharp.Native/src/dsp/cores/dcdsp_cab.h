@@ -41,6 +41,7 @@
 #endif
 
 #include "dcdsp_detail_fir.h"
+#include "dcdsp_twin.h"
 #include "dcdsp_cab_irs.h"
 
 #include <atomic>
@@ -73,6 +74,8 @@ public:
         for (auto& s : slots_) { s.rev.assign(kMaxTaps, 0.f); s.taps = 1; }
         activeSlot_.store(0, std::memory_order_release);
         for (auto& c : ch_) { c.fir.prepare(kMaxTaps); c.reset(); }
+        twin_.reset();
+        equalFrames_ = 0;
 
         // EVERY RATE CONVERSION IN THIS CORE HAPPENS HERE, ON THE OWNER THREAD.
         // prepare() is the one entry point that is allowed to spend 4,096 x 6
@@ -102,7 +105,7 @@ public:
         mixSmooth_.snapToTarget();   // a freshly prepared cab starts AT its mix
     }
 
-    void reset() { for (auto& c : ch_) c.reset(); }
+    void reset() { for (auto& c : ch_) c.reset(); twin_.reset(); equalFrames_ = 0; }
 
     // A model switch is a RATE CONVERSION of a 2,048-tap table (up to 4,096
     // output taps, six Lanczos taps each, two std::sin per tap) and setParams
@@ -215,6 +218,9 @@ public:
     // the swap is otherwise invisible from outside.
     int activeSlotForTest() const { return activeSlot_.load(std::memory_order_acquire); }
 
+    // Whether left and right are still computed as one.
+    bool channelsAreTwinsForTest() const { return twin_.same(); }
+
     bool hasCustomIr() const { return !customIr_.empty(); }
 
     void process(float* const* channels, int numChannels, int numFrames) {
@@ -243,27 +249,48 @@ private:
         float mixStep = 0.f;
         const float mixBase = mixSmooth_.blockStart(numFrames, mixStep);
 
-        for (int c = 0; c < nch; ++c) {
+        const bool once = twin_.share(ch_, channels, nch, numFrames);
+        const bool equalInput = !once && nch == 2 && TwinChannels::equalInput(channels, numFrames);
+        for (int c = 0; c < (once ? 1 : nch); ++c) {
             float* x = channels[c];
             if (!x) continue;
             Channel& st = ch_[c];
-            for (int i = 0; i < numFrames; ++i) {
-                float dry = x[i];
-                // Scrub before the FIR: one NaN in the history ring would
-                // poison the next `taps` output samples.
-                float in = std::isfinite(dry) ? dry : 0.f;
-                float w = st.fir.processSample(in, rev, taps);
+            const auto finish = [&](int i, float w) {
                 w = st.res.process(w);       // driver Fs resonance
                 w = st.lowCut.process(w);
                 w = st.highCut.process(w);
                 if (!std::isfinite(w)) w = 0.f;
                 const float m = mixBase + mixStep * static_cast<float>(i);
-                float y = wetOnly ? w : dry * (1.f - m) + w * m;
+                float y = wetOnly ? w : x[i] * (1.f - m) + w * m;
                 x[i] = wetOnly ? y : clampSafe(y);
+            };
+            // Scrub before the FIR: one NaN in the history ring would
+            // poison the next `taps` output samples.
+            const auto scrub = [](float v) { return std::isfinite(v) ? v : 0.f; };
+            int i = 0;
+            for (; i + 2 <= numFrames; i += 2) {
+                float w0, w1;
+                st.fir.processPair(scrub(x[i]), scrub(x[i + 1]), rev, taps, w0, w1);
+                finish(i, w0);
+                finish(i + 1, w1);
             }
+            if (i < numFrames) finish(i, st.fir.processSample(scrub(x[i]), rev, taps));
         }
+        if (once) TwinChannels::copyOutput(channels, numFrames);
+        else rejoinChannels(equalInput, numFrames);
 
         mixSmooth_.advanceBlock(numFrames);
+    }
+
+    // Channels that parted (a stereo pedal in front, a capture that was still
+    // loading) can become the same again. Once the whole convolution history
+    // had equal input, only the three filters can still differ.
+    void rejoinChannels(bool equalInput, int numFrames) {
+        equalFrames_ = equalInput ? std::min(equalFrames_ + numFrames, (int) kMaxTaps) : 0;
+        if (equalFrames_ < kMaxTaps) return;
+        const Channel &a = ch_[0], &b = ch_[1];
+        if (a.res.sameStateAs(b.res) && a.lowCut.sameStateAs(b.lowCut) && a.highCut.sameStateAs(b.highCut))
+            twin_.reset();
     }
 
 public:
@@ -415,6 +442,8 @@ private:
     std::vector<float> customIr_;      // user IR AT THE ENGINE RATE ("" = empty)
     double customRate_ = 48000.0;
     std::vector<Channel> ch_;
+    TwinChannels twin_;
+    int equalFrames_ = 0;              // frames in a row with equal input, up to kMaxTaps
 };
 
 } // namespace dcdsp

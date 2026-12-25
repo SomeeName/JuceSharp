@@ -32,12 +32,17 @@ measurement. Widen the window instead of trusting it.
 For a live needle use [`JuceTunerStream`](juce-tuner-stream.md), which owns the
 ring, the emit rate, the octave-slip median and the note hysteresis.
 
-## `useFftDifference` - the same answer, ~9x faster
+## The direct path
 
-The YIN difference function is O(W*tau_max): 2M multiply-adds per 256-sample
-legato hop in `JuceGuitarAnalyzer`, which is the dominant cost of the whole
-offline audio-to-chart pass. Expanding the square turns it into an
-autocorrelation,
+The YIN difference function is O(W*tau_max). The tuner compares 32 lags at once and
+stops as soon as it knows the first dip. Every lag still adds its samples one after
+the other, so the result has the bits of the simple double loop
+(`SimdDetectionLoopTests`). At window 2048, Release, an A2 takes 0.04 ms (about
+0.8 ms with the simple loop), and noise, where all lags are needed, 0.08 ms.
+
+## `useFftDifference` - the same answer through an FFT
+
+Expanding the square turns the difference function into an autocorrelation,
 
 ```
 d(tau) = sum_{i<W-tau} x[i]^2  +  sum_{tau<=i<W} x[i]^2  -  2 * r_x(tau)
@@ -56,8 +61,9 @@ zero, so the last few float digits differ. Measured (`FftYinEquivalenceTests`):
 |---|---|---|
 | 200 random 82-1000 Hz tones, worst disagreement | - | **0.0025 cents**, 0.00000 confidence |
 | synthetic corpus (A4, A2, bass low E clamped and unclamped, G3) | - | <= 0.0018 cents |
-| 400 detections at window 2048, Release | 1.893 ms/call | **0.203 ms/call (x9.3)** |
-| the same in a Debug build | 7.030 ms/call | 1.389 ms/call (x5.1) |
+
+When the direct path was still the simple loop, the FFT was 9 times as fast (0.203 ms
+against 1.893 ms at window 2048). The direct path above has caught up.
 
 `JuceGuitarAnalyzer` keeps the DIRECT path by default - its event stream is a
 bit-identity contract - and takes `new JuceGuitarAnalyzer(sampleRate,

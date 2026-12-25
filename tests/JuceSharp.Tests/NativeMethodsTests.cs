@@ -197,6 +197,8 @@ public sealed class NativeMethodsTests
     [InlineData(nameof(NativeMethods.EngineGetClickGain), "dca_engine_get_click_gain")]
     // v54: the time stretcher's own latency
     [InlineData(nameof(NativeMethods.SourceGetStretcherLatencySamples), "dca_source_get_stretcher_latency_samples")]
+    // v55: a song and its stems in one step
+    [InlineData(nameof(NativeMethods.EngineSeekSources), "dca_engine_seek_sources")]
     public void EveryEngineWaveAndV35Export_HasABindingNamedAfterIt(string member, string entryPoint)
     {
         var m = typeof(NativeMethods).GetMethod(member, BindingFlags.NonPublic | BindingFlags.Static);

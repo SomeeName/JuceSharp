@@ -154,8 +154,8 @@ public sealed class Wave4DspChainFixTests : IDisposable
     ///     <para>
     ///         <c>DspChain::hasParam</c> used to ask <c>getParam</c>, on the
     ///         stated grounds that it and <c>setParam</c> share one contract. They
-    ///         do not: <c>namamp</c> answers <c>getParam</c> for three status ids
-    ///         (<c>loaded</c>, <c>rateMismatch</c>, <c>resampling</c>) that its
+    ///         do not: <c>namamp</c> answers <c>getParam</c> for status ids
+    ///         (<c>loaded</c>, <c>rateMismatch</c> and others) that its
     ///         <c>setParam</c> rejects. So the pre-pass accepted the event, the
     ///         render started, and <c>applyAutomationEvent</c> failed MID-RENDER —
     ///         leaving the seat's chain in exactly the arbitrary half-swept state

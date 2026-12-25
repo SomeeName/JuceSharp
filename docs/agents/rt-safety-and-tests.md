@@ -625,6 +625,7 @@ a subset, and the rest were invisible.
 | `RtSandboxFourSeatsWaitAtMostOneBudget` | ABI v50: four seats at 0.4 blocks each are all answered inside one budget (a sequential wait needs 1.6); four wedged children cost one wait of at most one budget plus 1/16, one request per child per callback. |
 | `RtSandboxChildDropsARequestOverwrittenDuringItsCopy` | Bridge v4: `dcvb::takeRequest` reads the seat with the acquire and drops a request the parent began or finished overwriting during the copy (staged inside the copy callback, no sleep), including one the real `RemoteVstBridge` overwrites; a request still being written is not taken; the answer a re-preparing child gives without copying (`dcvb::answerInactive`, `juce_vst_host`) publishes nothing for a request the parent began overwriting (red with the check removed). Pure memory work, no device. |
 | `RtXrunCounterIsRealAndQuiet` | The dropout counters over the manual-pump device: real when there is a dropout, quiet when there is not. |
+| `RtDeviceScanLeavesTheMessageThreadAlone` | DotCharter #2213, through the EXPORTS: both device lists come back while the message thread does nothing, the manager's own types are not scanned, no JUCE type with a timer is made (each creates a window, which a hook counts), the names and their order are those of JUCE's types, the open device has its numbers, and a device plugged in after the last scan still opens through `dca_engine_reconfigure`. |
 | `RtXrunStatsAbiHonoursStructBytes` | The EXPORT, not the engine method — the `cbSize` contract, which a unit test of `fillXrunStats` can never reach. |
 
 **`DspChain::beginEdit` on a seat with an open scope ABORTS the stale scope and
@@ -880,10 +881,61 @@ step JUCE's 16-bit readers decode with) -- and converts back in
 `juce::MemoryAudioSource` it replaced (channel mapping, end-of-data clearing,
 position arithmetic). A 16-bit file at the device rate round-trips BIT-EXACT;
 a rate-converted or deeper source is rounded to the nearest step (<= -96 dBFS);
-overs get a coarser step instead of a clip. `tryPreloadIntoMemory` still
-decodes and resamples in float -- quantising after the conversion avoids a
-second rounding -- so a load briefly needs ~3x what the source then holds; the
-budget is charged what is HELD (`Int16PreloadSource::bytesFor`). Measured on
+overs get a coarser step instead of a clip. A load
+decodes and resamples in float, because quantising after the conversion avoids a
+second rounding. It does so in pieces (`src/PreloadDecode.h`): the opening
+thread reads a piece while up to three helpers convert the pieces before it, and
+each float piece is freed as soon as its int16 samples exist. The samples are
+the same as when the whole song is read and then converted, and
+`tests/preload_decode_test.cpp` holds the two against each other. A long WAV,
+FLAC or Ogg song is read by up to four readers and split into up to twice as many
+segments (`src/PreloadSegments.h`), so a silent part, which decodes quickly,
+leaves no thread idle. An Ogg seek can land a few samples off, so every join
+is proven: the reader before it goes on past the join and compares every frame,
+bit for bit, until 4096 frames that aren't all silent were the same. When one
+differs, it decodes the next segment itself and compares again at the join after
+that, so nothing that was right is decoded twice. Silence proves nothing: the
+reader before a silent segment checks all of it and the next join too. WAV needs
+no proof, because a sample's place in the file is known. A reader starts at a
+multiple of 4096 frames, because JUCE's Ogg reader mutes the rest of a
+4096-frame block after a damaged spot. A FLAC jump that needs more than 100 seeks
+(just before the end of a long silence it can need thousands) starts again some
+seconds earlier. One reader is left for MP3, whose frames
+depend on the ones before them, and for a FLAC file that doesn't say how long it
+is, which JUCE decodes in full each time it is opened. All songs together use at
+most half of the CPUs the process may use (`src/DecodeThreads.h`): an opening
+thread waits for a place, a helper goes without.
+A `.wem` thread that decodes ahead gives its place back when its segment is done,
+because the host may never read on.
+The budget is charged what is HELD (`PreloadedSamples::charged`).
+
+**A loaded song is packed while it may already play** (DotCharter #2214). Opening
+does nothing extra. `PreloadPacker` (one low-priority thread per engine) starts
+when no song was decoded for 2 s, packs one song at a time, rests half of the
+time, stops for every song that opens, and keeps the packed form when it saves at
+least an eighth. `PackedSamples` holds blocks of 256 frames, each with as few
+bits as its largest difference needs; every block stands alone, so a seek is an
+index. The callback unpacks one block at a time.
+- *The change* is two atomics in `PreloadedSamples`: the callback says "I read",
+  then looks which samples there are; the packer offers the packed ones, then looks
+  whether somebody reads, and frees the plain ones only when nobody does. The
+  callback never waits. Keep both sequentially consistent.
+- *Before it is offered*, the packer unpacks every block and compares it with the
+  plain samples. If one differs, the song stays plain. This also brings the code and
+  the packed samples into memory, so the callback isn't the first to touch them.
+- *Closing a song* never waits for the packer. A waiting song is freed at once.
+  The one in work is shared, and the packer lets go of it within milliseconds.
+- *Other readers* use `PreloadedSamples::copy`. `channelSamples` is only for the
+  load thread, before the packer gets the song.
+- *Cost* for six stems at 64 frames (`juce_sharp_preload_callback_bench`, by hand):
+  mean 0.3 -> 0.7 us, p99 1 -> 3 us, of 667 us at 96 kHz.
+- *Tests:* `preload_decode` plays six stems with jumps across the change and closes
+  songs at any moment; `RtPreloadIsPackedWhilePlaying` compares the engine's output
+  under the allocation hook, and `RtPackedStemsSlowedLoopedSoughtAndRestarted` does
+  so for packed stems behind the stretchers. The RT fixture keeps the packer off, because
+  scenarios count bytes; use `setQuiet` to start it.
+
+The 16 bits: measured on
 a 240 s stereo 44.1 kHz WAV at a 48 kHz device: 87.9 MB -> 43.9 MB per source.
 `RtPreloadedSourceHoldsSixteenBitPcm` pins it; verified non-vacuous by
 breaking each of its four checks (4-byte samples, a 1/32767 base step, no

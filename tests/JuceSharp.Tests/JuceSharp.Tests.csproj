@@ -36,10 +36,10 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.10.1" />
-        <PackageReference Include="xunit.v3" Version="4.0.2" />
-        <PackageReference Include="xunit.runner.visualstudio" Version="4.0.1" />
-        <PackageReference Include="coverlet.collector" Version="10.1.0" />
+        <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+        <PackageReference Include="xunit.v3" Version="4.0.4" />
+        <PackageReference Include="xunit.runner.visualstudio" Version="4.0.2" />
+        <PackageReference Include="coverlet.collector" Version="10.1.1" />
         <!--
             CiWorkflowLintTests PARSES .github/workflows/*.yml. A substring lint
             over CI YAML is worse than none: `permissions:` matches a comment
@@ -48,7 +48,7 @@
             to a regex and fatal on the runner. Test-only; the six packable
             projects take no dependency on it.
         -->
-        <PackageReference Include="YamlDotNet" Version="18.1.0" />
+        <PackageReference Include="YamlDotNet" Version="18.1.2" />
         <!--
             The managed .wem path DotCharter used before ABI v42 (Ww2Ogg.Core rebuilds
             an Ogg, NVorbis decodes it) is the REFERENCE the native decoder is compared
@@ -57,7 +57,7 @@
         -->
         <PackageReference Include="NVorbis" Version="0.10.5" />
         <PackageReference Include="Ww2Ogg.Core" Version="1.0.0" />
-        <PackageReference Include="coverlet.msbuild" Version="10.1.0">
+        <PackageReference Include="coverlet.msbuild" Version="10.1.1">
             <PrivateAssets>all</PrivateAssets>
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
         </PackageReference>

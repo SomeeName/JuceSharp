@@ -111,6 +111,7 @@
 #include "dcdsp_detail_os.h"
 #include "dcdsp_tonestack.h"
 #include "dcdsp_poweramp.h"
+#include "dcdsp_twin.h"
 
 #include <vector>
 #include <cmath>
@@ -153,6 +154,7 @@ public:
             c.outDc.prepare(sr_, 15.0);
             c.reset();
         }
+        twin_.reset();
         masterBuf_.assign(maxBlock_, 0.f);
         master_.reset(sampleRate, 0.01f);
         // `gain` spans up to +58 dB (~790x) on voicing 15 and lands as ONE
@@ -175,7 +177,7 @@ public:
         power_.snapToTarget();
     }
 
-    void reset() { for (auto& c : ch_) c.reset(); }
+    void reset() { for (auto& c : ch_) c.reset(); twin_.reset(); }
 
     // Test-only: the smoother's CURRENT value, so a gate case can assert a
     // freshly prepared core starts AT its configured value rather than
@@ -369,7 +371,8 @@ public:
             powerBuf_[i]    = power_.next();
         }
 
-        for (int c = 0; c < nch; ++c) {
+        const bool once = twin_.share(ch_, channels, nch, frames);
+        for (int c = 0; c < (once ? 1 : nch); ++c) {
             float* x = channels[c];
             if (!x) continue;
             Channel& st = ch_[c];
@@ -463,6 +466,7 @@ public:
             for (int i = 0; i < frames; ++i)
                 x[i] = detail::sanitize(st.outDc.process(x[i]) * masterBuf_[i]);
         }
+        if (once) TwinChannels::copyOutput(channels, frames);
     }
 
     int latencySamples() const { return 0; }
@@ -765,6 +769,7 @@ private:
     SmoothedValue preStage_, power_;
     std::vector<float> preStageBuf_, powerBuf_;
     std::vector<Channel> ch_;
+    TwinChannels twin_;
 };
 
 } // namespace dcdsp

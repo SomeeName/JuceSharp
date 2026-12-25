@@ -179,7 +179,7 @@ the AGPLv3 (JUCE 9) together with the GPL terms of Rubber Band and the ASIO SDK.
 
 `juce_sharp.dll` statically links (`juce_vst_host.exe` links JUCE alone):
 
-* **JUCE 9** (tag `9.0.3`) — **AGPLv3 or a commercial JUCE licence** (JUCE 9 EULA).
+* **JUCE 9** (tag `9.0.7`) — **AGPLv3 or a commercial JUCE licence** (JUCE 9 EULA).
 * **Rubber Band Library** (tag `v4.0.0`) — **GPLv2 or later, or a commercial
   licence.** Linking it puts the resulting binary under the GPL unless you hold one.
 * **Steinberg VST 3 SDK 3.8.0** — bundled inside JUCE, for VST3 hosting. **MIT.**

@@ -88,9 +88,9 @@ Every switch below is declared in `src/JuceSharp.Native/CMakeLists.txt`.
 | `DOTCHARTER_DSP_NEURAL`       | `ON`    | Build the `namamp` neural-capture module (NeuralAudio) into `juce_sharp`. |
 | `DOTCHARTER_STEMS_DEMUCS_CPP` | `OFF`   | Build native htdemucs (demucs.cpp) inference into `juce_sharp`. |
 | `JUCESHARP_BUILD_NATIVE_TESTS`| `ON`    | Build the native test executables (RT gate and friends). |
-| `JUCE_TAG`                    | `9.0.3` | JUCE git tag/branch to fetch. Configure FAILS if the JUCE sources found are a different version (a stale `FETCHCONTENT_SOURCE_DIR_JUCE` is not re-checked-out). |
+| `JUCE_TAG`                    | `9.0.7` | JUCE git tag/branch to fetch. Configure FAILS if the JUCE sources found are a different version (a stale `FETCHCONTENT_SOURCE_DIR_JUCE` is not re-checked-out). |
 | `RUBBERBAND_TAG`              | `v4.0.0`| Rubber Band git tag. |
-| `NEURALAUDIO_TAG`             | `v0.1.3`| NeuralAudio git sha/tag. |
+| `NEURALAUDIO_TAG`             | `v0.2.0`| NeuralAudio git sha/tag. |
 | `DEMUCS_CPP_TAG`              | `f1206e9adeea103aef4a636b9e62297cf1f8e34e` | demucs.cpp sha to fetch. |
 | `JUCESHARP_RID`               | host-derived | .NET RID used for the runtime deploy path. |
 
@@ -101,7 +101,7 @@ CMake warns if `JUCE_TAG` or `RUBBERBAND_TAG` is pointed at a mutable ref
 
 Nothing to download: ASIO is on by default on Windows and compiles against the
 ASIO headers **JUCE itself bundles** (`modules/juce_audio_devices/native/asio/`,
-since JUCE 8.0.15; ASIO SDK 2.3 in JUCE 9.0.3), which Steinberg dual-licenses as proprietary or **GPLv3**.
+since JUCE 8.0.15; ASIO SDK 2.3 in JUCE 9.0.7), which Steinberg dual-licenses as proprietary or **GPLv3**.
 No Steinberg SDK is vendored here. `JUCE_ASIO_USE_EXTERNAL_SDK`
 stays at JUCE's default of 0. `EngineSurfaceCoverageTests.Windows_build_registers_the_ASIO_host_type`
 fails if a Windows build ever loses the ASIO host type.

@@ -228,7 +228,9 @@ extern "C" {
 // v54: the time stretcher's own latency (DotCharter #1239):
 // dca_source_get_stretcher_latency_samples. One additive export; no struct or
 // signature changed.
-#define DCA_ABI_VERSION 54
+// v55: move a song and its stems in one step (DotCharter #2198):
+// dca_engine_seek_sources. One additive export; no struct or signature changed.
+#define DCA_ABI_VERSION 55
 
 // ---- Per-player live-input rigs (ABI v28) ---------------------------------
 // The engine hosts DCA_MAX_PLAYERS independent live-input rigs ("seats"). Each
@@ -2290,6 +2292,19 @@ DCA_API dca_status DCA_CALL dca_source_get_audible_position_seconds(dca_source_t
 // (the value the audio thread last published). NULL source or out-pointer ->
 // DCA_ERR_INVALID_ARG, with *out_samples zeroed when it is not NULL.
 DCA_API dca_status DCA_CALL dca_source_get_stretcher_latency_samples(dca_source_t source, int32_t* out_samples);
+
+// ABI v55 (DotCharter #2198): moves `count` sources of `engine` to `seconds` between two
+// audio blocks, and starts them there when `play` is not 0. With one
+// dca_source_seek_seconds per source a block can run in the middle, and the
+// sources moved before it are then one block ahead of the others until the next
+// seek. `play` 0 leaves playing sources playing and stopped ones stopped.
+// The audio thread never waits for this call: a block that starts while the
+// sources move leaves them out, and everything else plays on.
+// Not on the audio thread. A NULL engine, array or source, a source of another
+// engine, count < 1 or a position that isn't a finite number ->
+// DCA_ERR_INVALID_ARG, and then no source has moved.
+DCA_API dca_status DCA_CALL dca_engine_seek_sources(dca_engine_t engine, const dca_source_t* sources, int32_t count,
+                                                    double seconds, int32_t play);
 
 // ---- VST3 plugin parameters (ABI v4) -------------------------------------
 // Hosted parameter accessors. Use the two-call pattern for the info string.

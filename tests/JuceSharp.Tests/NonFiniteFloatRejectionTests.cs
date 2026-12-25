@@ -153,6 +153,12 @@ public sealed class NonFiniteFloatRejectionTests : IDisposable
             foreach (var bad in BadDoubles)
                 Assert.Equal(NativeMethods.DcaStatus.InvalidArg, NativeMethods.SourceSeek(s, bad));
             Assert.Equal(NativeMethods.DcaStatus.Ok, NativeMethods.SourceSeek(s, 0.5));
+
+            foreach (var bad in BadDoubles)
+                Assert.Equal(NativeMethods.DcaStatus.InvalidArg,
+                    NativeMethods.EngineSeekSources(engine.NativeHandle, [s], 1, bad, 0));
+            Assert.Equal(NativeMethods.DcaStatus.Ok,
+                NativeMethods.EngineSeekSources(engine.NativeHandle, [s], 1, 0.5, 0));
         }
         finally
         {
@@ -241,7 +247,7 @@ public sealed class NonFiniteFloatRejectionTests : IDisposable
             "EngineSetEqBand", "EngineSetMasterLimiter",
             "EngineChartSourceSetParamsForPlayer",
             "SourceSetVolume", "SourceSetPan", "SourceSetTempo", "SourceSetPitchSemitones",
-            "SourceSeek",
+            "SourceSeek", "EngineSeekSources",
             "GenerateWaveform",
             "ConvertAudioForDevice",
         };

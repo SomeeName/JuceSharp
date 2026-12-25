@@ -13,7 +13,7 @@ src/JuceSharp.Native/build/
 src/JuceSharp.Native/out/
 
 # No Steinberg SDK is vendored: ASIO compiles against the headers JUCE (8.0.15+,
-# 9.0.3 today) bundles (GPLv3 / proprietary). src/JuceSharp.Native/.gitignore still ignores
+# 9.0.7 today) bundles (GPLv3 / proprietary). src/JuceSharp.Native/.gitignore still ignores
 # third_party/ASIOSDK*/ so a local SDK copy is never committed by accident.
 
 # Deployed native binary (rebuilt locally; never committed)

@@ -5,7 +5,7 @@ project(JuceSharpNative
     # sees. It sat at 0.3.0 for five releases while dca_version_string()
     # hard-coded the same stale number a second time; the string is generated
     # from this now, so there is one place to bump.
-    VERSION 1.6.0
+    VERSION 1.7.0
     DESCRIPTION "JuceSharp native audio engine (JUCE-based)"
     # C is required as of JUCE 8.0.15 (and by 9.x, which builds its zlib/FLAC as C) — its own CMakeLists hard-errors with
     # "A C compiler is required to build targets that depend on JUCE" when the
@@ -67,7 +67,7 @@ endif()
 # p1-13: pin to a tagged release, fetched by the commit that tag names
 # (JUCE_COMMIT below: a tag CAN be moved upstream, a commit cannot). Override at
 # configure time via -DJUCE_TAG=... -DJUCE_COMMIT=... for a different release.
-# 9.0.3 (2026-09). A PURE PORT from 8.0.15: same behaviour, no new feature. What
+# The port to JUCE 9 (9.0.3, 2026-09). A PURE PORT from 8.0.15: same behaviour, no new feature. What
 # 9.0.x changes underneath THIS engine, read off `git diff 8.0.15 9.0.3`, and
 # what was done about each:
 #   * juce_audio_formats: registerBasicFormats() now registers OpusAudioFormat
@@ -103,6 +103,28 @@ endif()
 #     reaches plugin UI rendering — but re-check real editors (HiDPI included).
 #   * Licence: JUCE 9 modules are AGPLv3 or the JUCE 9 commercial EULA.
 #
+# 9.0.7 (2026-12), from 9.0.3. Same formats, same flags, no change to our code.
+# The entries in JUCE's BREAKING_CHANGES.md, checked against this engine:
+#   * File on Windows: a path that starts with one slash now counts as absolute
+#     and resolves against the drive of the file it is joined to. We only build
+#     File objects from full paths, and never call isAbsolutePath.
+#   * JSON, XML, ValueTree and var data nested more than 256 levels deep is
+#     refused. The only JSON we parse is the plugin host's flat pipe messages.
+#   * DropShadower is one window instead of four, createNewPeer and addToDesktop
+#     changed: the host's editor window has the native title bar and overrides
+#     neither.
+#   * Message boxes and AlertWindow: this code shows none.
+# Also different underneath us:
+#   * MIDI input on Windows gives sysex buffers back from the driver callback
+#     again instead of from its own thread, and closing an unplugged device no
+#     longer retries for 100 ms. MIDI OUTPUT still does not retry a refused
+#     open or send, so MidiOutputDevice.h keeps its two retry loops.
+#   * WASAPI delivers no callback after stop() has returned, and an input-only
+#     device gets its input.
+#   * The audio readers check malformed files. Well-formed WAV, FLAC, AIFF, Ogg
+#     Vorbis and MP3 files decode bit-identical to 9.0.3.
+#   * The bundled VST3 SDK (3.8.0) and ASIO headers (2.3) are unchanged.
+#
 # Source-only: the C ABI exposes no JUCE type, so DCA_ABI_VERSION does NOT move.
 # The DLL must still be rebuilt and redeployed before managed code runs.
 #
@@ -112,12 +134,12 @@ endif()
 # _deps/juce-src and went on compiling 8.0.13 for the whole 8.0.15 release while
 # JUCESHARP_JUCE_TAG told dca_version_string() "8.0.15". The version check after
 # FetchContent_MakeAvailable below now refuses that mismatch at configure time.
-set(JUCE_TAG "9.0.3" CACHE STRING "JUCE git tag/branch to fetch")
+set(JUCE_TAG "9.0.7" CACHE STRING "JUCE git tag/branch to fetch")
 # The fetch is pinned by COMMIT, not by the tag (a tag can be moved upstream):
 # JUCE_COMMIT is the commit JUCE_TAG named when it was pinned. Override BOTH
 # together. JUCE_TAG stays the release name the version check below compares.
 # No GIT_SHALLOW: CMake can only shallow-clone a branch or tag, never a SHA.
-set(JUCE_COMMIT "be29c81492b6151c8ea8d14c840e1311963b3a83" CACHE STRING "JUCE commit of JUCE_TAG")
+set(JUCE_COMMIT "ae9ad0d7bc5f7a96d11c69b23c1560132aadb99a" CACHE STRING "JUCE commit of JUCE_TAG")
 if(JUCE_TAG MATCHES "^(main|master|develop|HEAD)$")
     message(WARNING "JuceSharp: JUCE_TAG='${JUCE_TAG}' is a mutable ref; builds are not reproducible. "
                     "Set -DJUCE_TAG=<tag-or-sha> for a pinned build.")
@@ -133,7 +155,9 @@ else()
     FetchContent_Declare(
         JUCE
         GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-        GIT_TAG        ${JUCE_COMMIT})
+        GIT_TAG        ${JUCE_COMMIT}
+        PATCH_COMMAND  ${CMAKE_COMMAND} -DJUCE_SOURCE=<SOURCE_DIR>
+                       -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/patch_juce_asio_scan.cmake)
     FetchContent_MakeAvailable(JUCE)
 endif()
 
@@ -157,6 +181,12 @@ foreach(_part IN ITEMS MAJOR_VERSION MINOR_VERSION BUILDNUMBER)
     endforeach()
 endforeach()
 list(JOIN _jucesharp_juce_version "." _jucesharp_juce_version)
+file(STRINGS "${_jucesharp_juce_src}/modules/juce_audio_devices/native/juce_ASIO_windows.cpp"
+     _jucesharp_asio_patch REGEX "JuceSharp: opened directly")
+if(NOT _jucesharp_asio_patch)
+    message(STATUS "JuceSharp: these JUCE sources are unpatched (a directory given by hand), so an ASIO "
+                   "scan takes about 25 ms longer. cmake/patch_juce_asio_scan.cmake patches them.")
+endif()
 message(STATUS "JuceSharp: JUCE sources at ${_jucesharp_juce_src} are version ${_jucesharp_juce_version} (JUCE_TAG=${JUCE_TAG})")
 if(JUCE_TAG MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$" AND NOT _jucesharp_juce_version STREQUAL JUCE_TAG)
     message(FATAL_ERROR
@@ -227,6 +257,7 @@ set(JUCESHARP_SYNTH_SOURCES
 set(JUCESHARP_CORE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/dotcharter_audio.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioEngine.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/DeviceList.cpp
     ${JUCESHARP_RIG_FACTORY_SOURCES}
     ${JUCESHARP_SYNTH_SOURCES}
     ${CMAKE_CURRENT_SOURCE_DIR}/src/RubberBandAudioSource.cpp
@@ -507,7 +538,7 @@ if(DOTCHARTER_STEMS_DEMUCS_CPP)
         "${demucs_cpp_SOURCE_DIR}/cli-apps/threaded_inference.hpp")
     # p4.3: demucs's VENDORED Eigen must stay scoped to the demucs TUs (plus
     # StemSeparator.cpp, which includes demucs headers). Target-wide it would
-    # shadow the Eigen that NeuralAudio/RTNeural pin for the namamp path when
+    # shadow the Eigen that NeuralAudio pins for the namamp path when
     # both neural options are enabled — two vendored Eigens, one include
     # order bug. Per-source INCLUDE_DIRECTORIES keeps each stack on its own
     # copy.
@@ -549,8 +580,8 @@ endif()
 # ---------------------------------------------------------------------------
 # Neural amp capture playback ("namamp": mikeoliphant/NeuralAudio, MIT)
 # ---------------------------------------------------------------------------
-# Brings NAM Core (MIT) + RTNeural (BSD-3) + Eigen (MPL-2) — all
-# closed-source-safe — and plays .nam AND .aidax captures through one API.
+# Brings NAM Core (MIT) + RTNeural (BSD-3) + Eigen (MPL-2) + AudioDsp (MIT)
+# with pffft (BSD-style) — all closed-source-safe — and plays .nam AND .aidax captures through one API.
 # Default ON: the shipped DLL must contain the namamp module or the managed
 # catalogue mirror breaks, and the documented rebuild command passes no
 # flags. Turn OFF for a network-free / minimal build (the module simply
@@ -558,13 +589,14 @@ endif()
 # distribution (plan §4.4) EXCEPT NeuralAudio + RTNeural, which are AVX2 since
 # 2026-09-24 — see JUCESHARP_NEURAL_AVX2 below for what that costs.
 option(DOTCHARTER_DSP_NEURAL "Build the namamp neural-capture module (NeuralAudio) into juce_sharp" ON)
-# Pinned to a RELEASE TAG. (This used to read "NeuralAudio has no release tags"
-# and pin the SHA 41d0cf6dddfbda55f2b5c7e02b8e0feb9fe58155 — that was wrong:
-# upstream tags v0.0.1..v0.1.3, and the old SHA sat 9 days and 15 commits
-# BEHIND v0.1.3.) Override with -DNEURALAUDIO_TAG=... if needed.
-set(NEURALAUDIO_TAG "v0.1.3" CACHE STRING "NeuralAudio git sha/tag to fetch")
+# Pinned to a release tag. Override NEURALAUDIO_TAG and NEURALAUDIO_COMMIT
+# together if needed.
+# 0.2.0 (2026-12), from 0.1.3: the 63 captures DotCharter ships, played before
+# and after with the same input, differ by at most -96 dB relative to the
+# signal, and take a little over half the time to process.
+set(NEURALAUDIO_TAG "v0.2.0" CACHE STRING "NeuralAudio git sha/tag to fetch")
 # Fetched by the commit NEURALAUDIO_TAG named when pinned (see JUCE_COMMIT).
-set(NEURALAUDIO_COMMIT "b1137e1db2d43670e7dcf6345ade7808613cac20" CACHE STRING "NeuralAudio commit of NEURALAUDIO_TAG")
+set(NEURALAUDIO_COMMIT "5ccca52f92bc0ec96142f40e0df53a17c461d3cb" CACHE STRING "NeuralAudio commit of NEURALAUDIO_TAG")
 
 if(DOTCHARTER_DSP_NEURAL)
     include(FetchContent)
@@ -576,27 +608,34 @@ if(DOTCHARTER_DSP_NEURAL)
     # static kernels cover, so turning it off would silently refuse a subset
     # of .nam files. FORCE also heals stale caches.
     set(BUILD_NAMCORE ON CACHE BOOL "NAM Core backend (fallback loader for non-standard A2 captures)" FORCE)
-    # Submodule strategy: NON-recursive. NeuralAmpModelerCore's own nested
-    # Dependencies (gitlab-hosted Eigen clones) fail intermittently AND are
-    # never used — NeuralAudio compiles the NAM sources against RTNeural's
-    # in-tree Eigen + json (see its SYSTEM include dirs). The only nested
-    # submodule the build touches is RTNeural's xsimd (GitHub), which the
-    # PATCH_COMMAND inits idempotently. Whole fetch stays on GitHub.
-    # The second PATCH_COMMAND step (cmake/PatchNeuralAudio.cmake, idempotent)
-    # drops a stray argument from NeuralAudio's source_group() calls that
-    # CMake 4.5 rejects (DotCharter#885; no policy covers it).
+    # Submodule strategy: NON-recursive, and only the ones the library builds.
+    # NeuralAmpModelerCore's own nested Dependencies (gitlab-hosted Eigen
+    # clones) fail intermittently AND are never used: since 0.2.0 NeuralAudio
+    # compiles everything, RTNeural included, against its own deps/eigen
+    # (5.0.1) and deps/json (3.12.0). The only nested submodule the build
+    # touches is RTNeural's xsimd (GitHub), which the PATCH_COMMAND inits
+    # idempotently. Whole fetch stays on GitHub.
+    # AudioDsp (with its copy of pffft) runs the convolution of NAM's "Linear"
+    # captures.
     # SOURCE_SUBDIR adds ONLY the NeuralAudio object library (not the C API /
-    # utils).
+    # utils). It also skips NeuralAudio's own project() call, which is where
+    # the library takes its version from, so that is set here.
+    string(REGEX REPLACE "^v" "" NeuralAudio_VERSION "${NEURALAUDIO_TAG}")
     FetchContent_Declare(
         neuralaudio
         GIT_REPOSITORY https://github.com/mikeoliphant/NeuralAudio.git
         GIT_TAG        ${NEURALAUDIO_COMMIT}
-        GIT_SUBMODULES "deps/NeuralAmpModelerCore;deps/RTNeural;deps/math_approx"
+        GIT_SUBMODULES "deps/NeuralAmpModelerCore;deps/RTNeural;deps/math_approx;deps/eigen;deps/AudioDsp"
         GIT_SUBMODULES_RECURSE OFF
         PATCH_COMMAND  git -C deps/RTNeural submodule update --init modules/xsimd
-              COMMAND  ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_LIST_DIR}/cmake/PatchNeuralAudio.cmake
         SOURCE_SUBDIR  NeuralAudio)
     FetchContent_MakeAvailable(neuralaudio)
+
+    # AudioDsp asks everything that links it for C++20, and NeuralAudio passes
+    # that on, which would move all of juce_sharp and its tests from C++17 to
+    # C++20. The neural libraries themselves still build as C++20. Our one
+    # caller, NamAmpModule.cpp, includes only NeuralModel.h, which is C++17.
+    set_property(TARGET AudioDsp PROPERTY INTERFACE_COMPILE_FEATURES "")
 
     # NeuralAudio + RTNeural at AVX2 (MSVC). Every Eigen / RTNeural translation
     # unit — NeuralAudio's own sources (the WaveNet / LSTM kernels, NAM Core) and
@@ -622,12 +661,13 @@ if(DOTCHARTER_DSP_NEURAL)
 
     target_sources(juce_sharp PRIVATE
         src/dsp/NamAmpModule.cpp
-        src/dsp/NamAmpModule.h)
+        src/dsp/NamAmpModule.h
+        src/dsp/NamCaptureFile.h)
     target_link_libraries(juce_sharp PRIVATE NeuralAudio)
     # NeuralModel.h pulls in nlohmann json; scope that include to the one
     # adapter TU (mirror of the demucs Eigen scoping above).
     set_source_files_properties(src/dsp/NamAmpModule.cpp PROPERTIES
-        INCLUDE_DIRECTORIES "${neuralaudio_SOURCE_DIR}/deps/RTNeural/modules/json")
+        INCLUDE_DIRECTORIES "${neuralaudio_SOURCE_DIR}/deps/json")
     target_compile_definitions(juce_sharp PRIVATE DOTCHARTER_DSP_NEURAL=1)
     # The test targets compile the same TU. (This append does NOT "only reach
     # tests/", which is what the comment used to claim: JUCESHARP_CORE_SOURCES
@@ -639,7 +679,7 @@ if(DOTCHARTER_DSP_NEURAL)
     # inherits it rather than having to rediscover the path.)
     list(APPEND JUCESHARP_CORE_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/src/dsp/NamAmpModule.cpp)
     list(APPEND JUCESHARP_CORE_DEFINITIONS DOTCHARTER_DSP_NEURAL=1)
-    set(JUCESHARP_NEURAL_JSON_INCLUDE "${neuralaudio_SOURCE_DIR}/deps/RTNeural/modules/json")
+    set(JUCESHARP_NEURAL_JSON_INCLUDE "${neuralaudio_SOURCE_DIR}/deps/json")
     message(STATUS "JuceSharp: namamp neural module ENABLED (NeuralAudio @ ${NEURALAUDIO_TAG})")
 else()
     target_compile_definitions(juce_sharp PRIVATE DOTCHARTER_DSP_NEURAL=0)

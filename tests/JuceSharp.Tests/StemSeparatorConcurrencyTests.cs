@@ -356,7 +356,8 @@ public class StemSeparatorConcurrencyTests : IDisposable
         // which is a behaviour change to the progress contract — left for the
         // owner rather than slipped into an audit. See the JuceSharp AGENTS.md
         // validation section.
-        Assert.Contains("queued", phasesB);
+        // A late report can still be on its way into the list.
+        lock (phasesB) Assert.Contains("queued", phasesB);
     }
 }
 

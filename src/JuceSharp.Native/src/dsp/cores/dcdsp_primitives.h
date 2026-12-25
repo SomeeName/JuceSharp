@@ -18,6 +18,7 @@
 #define DCDSP_PRIMITIVES_H
 
 #include <cmath>
+#include <cstring>
 #include <vector>
 #include <array>
 #include <algorithm>
@@ -318,6 +319,10 @@ public:
         return y;
     }
     void reset() { mZ1 = mZ2 = 0.f; }
+    /// Same memory of the past, bit for bit (not the coefficients).
+    bool sameStateAs(const Biquad& o) const {
+        return std::memcmp(&mZ1, &o.mZ1, sizeof(float)) == 0 && std::memcmp(&mZ2, &o.mZ2, sizeof(float)) == 0;
+    }
 
 private:
     static void common(double sr, double fc, double Q,

@@ -23,10 +23,13 @@ their source is committed to this repository.
 
 ### JUCE
 
-- Version: **9.0.3** (`JUCE_TAG`), fetched as commit be29c81492b6151c8ea8d14c840e1311963b3a83 (`JUCE_COMMIT`), <https://github.com/juce-framework/JUCE>
+- Version: **9.0.7** (`JUCE_TAG`), fetched as commit ae9ad0d7bc5f7a96d11c69b23c1560132aadb99a (`JUCE_COMMIT`), <https://github.com/juce-framework/JUCE>
 - Copyright (c) Raw Material Software Limited
+- Changed: `checkClassIsOk` in `juce_ASIO_windows.cpp` opens a driver's registry
+  key directly instead of walking all class ids
+  (`src/JuceSharp.Native/cmake/patch_juce_asio_scan.cmake`)
 - Linked into: `juce_sharp.dll` and `juce_vst_host.exe`
-- Licence: **AGPLv3 or the commercial JUCE 9 licence.** JUCE 9.0.3's
+- Licence: **AGPLv3 or the commercial JUCE 9 licence.** JUCE 9.0.7's
   `LICENSE.md` says:
 
   > The JUCE Framework modules are dual-licensed under the
@@ -59,7 +62,7 @@ their source is committed to this repository.
 
 ### Steinberg VST 3 SDK
 
-- Version: **3.8.0**, the copy bundled inside JUCE 9.0.3
+- Version: **3.8.0**, the copy bundled inside JUCE 9.0.7
   (`modules/juce_audio_processors_headless/format_types/VST3_SDK/`, which JUCE
   modified in two files to silence clang-tidy warnings),
   <https://github.com/steinbergmedia/vst3sdk>
@@ -72,7 +75,7 @@ their source is committed to this repository.
 
 ### Steinberg ASIO SDK headers
 
-- Version: **ASIO 2.3**, the headers bundled inside JUCE 9.0.3
+- Version: **ASIO 2.3**, the headers bundled inside JUCE 9.0.7
   (`modules/juce_audio_devices/native/asio/`). This repository vendors no
   Steinberg SDK of its own.
 - Copyright (c) 2025, Steinberg Media Technologies GmbH
@@ -104,13 +107,15 @@ the `namamp` module.
 
 | Component | Version | Copyright | Licence |
 |---|---|---|---|
-| **NeuralAudio**, <https://github.com/mikeoliphant/NeuralAudio> | **v0.1.3** (`NEURALAUDIO_TAG`), commit b1137e1db2d43670e7dcf6345ade7808613cac20 (`NEURALAUDIO_COMMIT`) | Copyright (c) 2024 Mike Oliphant | MIT |
-| NeuralAmpModelerCore (NAM Core), submodule of NeuralAudio | as pinned by NeuralAudio v0.1.3 | Copyright (c) 2023 Steven Atkinson | MIT |
-| RTNeural, submodule of NeuralAudio | as pinned by NeuralAudio v0.1.3 | Copyright (c) 2020, jatinchowdhury18 | BSD-3-Clause |
-| math_approx, submodule of NeuralAudio | as pinned by NeuralAudio v0.1.3 | Copyright (c) 2024, jatinchowdhury18 | BSD-3-Clause |
+| **NeuralAudio**, <https://github.com/mikeoliphant/NeuralAudio> | **v0.2.0** (`NEURALAUDIO_TAG`), commit 5ccca52f92bc0ec96142f40e0df53a17c461d3cb (`NEURALAUDIO_COMMIT`) | Copyright (c) 2024 Mike Oliphant | MIT |
+| NeuralAmpModelerCore (NAM Core), submodule of NeuralAudio | as pinned by NeuralAudio v0.2.0 | Copyright (c) 2023 Steven Atkinson | MIT |
+| RTNeural, submodule of NeuralAudio | as pinned by NeuralAudio v0.2.0 | Copyright (c) 2020, jatinchowdhury18 | BSD-3-Clause |
+| math_approx, submodule of NeuralAudio | as pinned by NeuralAudio v0.2.0 | Copyright (c) 2024, jatinchowdhury18 | BSD-3-Clause |
 | xsimd, submodule of RTNeural | as pinned by RTNeural | Copyright (c) 2016, Johan Mabille, Sylvain Corlay, Wolf Vollprecht and Martin Renou; (c) 2016, QuantStack; (c) 2018, Serge Guelton | BSD-3-Clause |
-| nlohmann/json, vendored in RTNeural | 3.11.1 | Copyright (c) 2013-2022 Niels Lohmann | MIT |
-| Eigen, vendored in RTNeural | 3.4 | Eigen contributors | MPL-2.0 (<https://www.mozilla.org/MPL/2.0/>); its source is available from <https://gitlab.com/libeigen/eigen> and inside the pinned RTNeural tree |
+| nlohmann/json, vendored in NeuralAudio | 3.12.0 | Copyright (c) 2013-2022 Niels Lohmann | MIT |
+| Eigen, submodule of NeuralAudio | 5.0.1 | Eigen contributors | MPL-2.0 (<https://www.mozilla.org/MPL/2.0/>); its source is available from <https://gitlab.com/libeigen/eigen> and inside the pinned NeuralAudio tree |
+| AudioDsp, submodule of NeuralAudio (the convolution of "Linear" captures) | as pinned by NeuralAudio v0.2.0 | Copyright (c) 2026 Mike Oliphant | MIT |
+| pffft, vendored in AudioDsp | 1.3.2 | Copyright (c) 2020 Dario Mambro; (c) 2019 Hayati Ayguen; (c) 2013 Julien Pommier; (c) 2004 the University Corporation for Atmospheric Research ("UCAR"), all rights reserved, developed by NCAR's Computational and Information Systems Laboratory, UCAR | BSD-style ([§ 6](#6-licence-texts)) |
 
 ### demucs.cpp (native stem separation, optional)
 
@@ -233,7 +238,7 @@ each package's own dependencies):
 ### MIT
 
 Applies, with the copyright lines given above, to the VST 3 SDK, NeuralAudio,
-NAM Core, nlohmann/json, demucs.cpp and OwnAudioSharp.
+NAM Core, nlohmann/json, AudioDsp, demucs.cpp and OwnAudioSharp.
 
 ```
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -285,6 +290,40 @@ SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
 CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### pffft (FFTPACK)
+
+Applies, with the copyright lines given above, to pffft.
+
+```
+Redistribution and use of the Software in source and binary forms,
+with or without modification, is permitted provided that the
+following conditions are met:
+
+- Neither the names of NCAR's Computational and Information Systems
+Laboratory, the University Corporation for Atmospheric Research,
+nor the names of its sponsors or contributors may be used to
+endorse or promote products derived from this Software without
+specific prior written permission.
+
+- Redistributions of source code must retain the above copyright
+notices, this list of conditions, and the disclaimer below.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions, and the disclaimer below in the
+documentation and/or other materials provided with the
+distribution.
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING, BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE CONTRIBUTORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH THE
+SOFTWARE.
 ```
 
 ### GPL / AGPL / MPL

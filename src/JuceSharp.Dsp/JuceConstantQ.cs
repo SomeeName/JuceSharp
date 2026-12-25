@@ -91,10 +91,10 @@ public sealed class JuceConstantQ
     /// <summary>CQT bins per semitone (2 at quarter-tone resolution).</summary>
     public int    Step          { get; }
 
-    private readonly float[][] _kernelRe;  // [bin][n]
-    private readonly float[][] _kernelIm;
-    private readonly int[]     _halfLen;   // (L-1)/2 per bin
+    // Shared by all instances with the same settings.
+    private readonly ConstantQKernels _kernels;
     private readonly int       _maxHalf;
+    private readonly float[]   _window;    // the samples of the frame being calculated
 
     // Low temporal percentile of broadband frame energy = the adaptive noise
     // floor (minimum statistics): the total energy when nothing is played.
@@ -251,9 +251,9 @@ public sealed class JuceConstantQ
     private readonly int _totalBins;
 
     /// <summary>
-    /// Build the per-bin complex kernels (one per bin, length set by the constant Q so low
-    /// bins integrate longer) for one analysis instance. This is the expensive step;
-    /// construct once and reuse. The shipping configuration lives in
+    /// Prepare one analysis instance. Its per-bin complex kernels (length set by the constant Q,
+    /// so low bins integrate longer) are the expensive part. The last table is kept and shared
+    /// with later instances that have the same settings. The shipping configuration lives in
     /// <c>LiveCqtConfig</c> — pass those constants rather than literals.
     /// </summary>
     /// <param name="sampleRate">Sample rate in Hz of the audio to be analysed.</param>
@@ -323,44 +323,15 @@ public sealed class JuceConstantQ
         SubOctaveBins = subOctaveBins;
         _totalBins = subOctaveBins + binCount;
 
-        // Constant Q: Q = 1 / (2^(1/bpo) - 1); kernel length L_b = Q * sr / f_b.
-        double q = 1.0 / (Math.Pow(2.0, 1.0 / binsPerOctave) - 1.0);
-        int maxLenCap = maxKernelSamples > 0 ? maxKernelSamples : sampleRate / 2; // bound the lowest-bin window
-        MaxKernelSamples = maxLenCap;
-        _kernelRe = new float[_totalBins][];
-        _kernelIm = new float[_totalBins][];
-        _halfLen = new int[_totalBins];
-        int maxHalf = 0;
-        for (int p = 0; p < _totalBins; p++)
-        {
-            // p is the PHYSICAL index; p - SubOctaveBins is the bin, negative below fMin.
-            double fb = FMinHz * Math.Pow(2.0, (p - subOctaveBins) / (double)binsPerOctave);
-            int len = (int)Math.Round(q * sampleRate / fb);
-            len = Math.Min(len, maxLenCap);
-            if (len < 4) len = 4;
-            if ((len & 1) == 0) len++;     // odd → integer center
-            int half = (len - 1) / 2;
-            _halfLen[p] = half;
-            if (half > maxHalf) maxHalf = half;
-
-            var re = new float[len];
-            var im = new float[len];
-            double wsum = 0;
-            for (int n = 0; n < len; n++)
-                wsum += 0.5 - 0.5 * Math.Cos(2.0 * Math.PI * n / (len - 1));
-            double norm = wsum > 0 ? wsum : 1.0;
-            for (int n = 0; n < len; n++)
-            {
-                double w = 0.5 - 0.5 * Math.Cos(2.0 * Math.PI * n / (len - 1));
-                double arg = 2.0 * Math.PI * fb * (n - half) / sampleRate;
-                re[n] = (float)(w * Math.Cos(arg) / norm);
-                im[n] = (float)(-w * Math.Sin(arg) / norm);
-            }
-            _kernelRe[p] = re;
-            _kernelIm[p] = im;
-        }
-        _maxHalf = maxHalf;
+        MaxKernelSamples = maxKernelSamples > 0 ? maxKernelSamples : sampleRate / 2; // bound the lowest-bin window
+        _kernels = ConstantQKernels.For(new ConstantQKernels.Settings(
+            sampleRate, FMinHz, binsPerOctave, _totalBins, subOctaveBins, MaxKernelSamples));
+        _maxHalf = _kernels.MaxHalf;
+        _window = new float[2 * _maxHalf + 1];
     }
+
+    /// <summary>The kernel table, to check that instances share it.</summary>
+    internal ConstantQKernels Kernels => _kernels;
 
     /// <summary>Nearest CQT bin for a MIDI pitch.</summary>
     public int BinForMidi(double midi) => (int)Math.Round((midi - FMinMidi) * Step);
@@ -395,11 +366,12 @@ public sealed class JuceConstantQ
         var matrix = new float[_totalBins][];
         for (int p = 0; p < _totalBins; p++) matrix[p] = new float[frames];
 
+        var column = new float[_totalBins];
         for (int f = 0; f < frames; f++)
         {
-            int center = f * Hop;
-            for (int p = 0; p < _totalBins; p++)
-                matrix[p][f] = KernelMagnitude(y, center, p);
+            CopyWindow(y, (long)f * Hop - _maxHalf);
+            _kernels.Magnitudes(_window, column);
+            for (int p = 0; p < _totalBins; p++) matrix[p][f] = column[p];
         }
         _matrix = matrix;
 
@@ -429,34 +401,14 @@ public sealed class JuceConstantQ
         _noiseEnergyOffline = esort[Math.Clamp((int)(NoisePercentile * (frames - 1)), 0, frames - 1)];
     }
 
-    private float KernelMagnitude(ReadOnlySpan<float> y, int center, int physicalBin)
+    // The window that starts at a sample of the clip, with zeros before and after the clip.
+    private void CopyWindow(ReadOnlySpan<float> y, long start)
     {
-        var re = _kernelRe[physicalBin];
-        var im = _kernelIm[physicalBin];
-        int half = _halfLen[physicalBin];
-        int start = center - half;
-        float sr = 0, si = 0;
-        for (int n = 0; n < re.Length; n++)
-        {
-            int idx = start + n;
-            if ((uint)idx >= (uint)y.Length) continue; // zero-pad edges
-            float x = y[idx];
-            sr += x * re[n];
-            si += x * im[n];
-        }
-        return Finite(MathF.Sqrt(sr * sr + si * si));
+        System.Array.Clear(_window);
+        int from = (int)Math.Max(0, start);
+        int to = (int)Math.Min(y.Length, start + _window.Length);
+        if (to > from) y[from..to].CopyTo(_window.AsSpan((int)(from - start)));
     }
-
-    /// <summary>
-    /// Non-finite results never leave a kernel. <see cref="Push"/> scrubs its input, so the
-    /// streaming path cannot see a NaN sample — but a dot product can still overflow to ±Inf
-    /// on a pathological input, and <see cref="AnalyzeWhole"/> reads a caller-owned span it
-    /// must not (and, at whole-song size, cannot affordably) copy to scrub. Guarding the
-    /// output is one comparison per (bin, frame) instead of one per tap, and it is what keeps
-    /// every downstream statistic — the per-bin floors, the frame energies, the noise floor —
-    /// finite. It changes nothing for finite input.
-    /// </summary>
-    private static float Finite(float m) => float.IsFinite(m) ? m : 0f;
 
     // ─── Streaming transform ───────────────────────────────────────────────
     /// <summary>Begin (or restart) streaming; <paramref name="streamPosition"/>
@@ -576,8 +528,8 @@ public sealed class JuceConstantQ
         for (int offset = 0; offset < samples.Length; offset += headroom)
         {
             var chunk = samples.Slice(offset, Math.Min(headroom, samples.Length - offset));
-            // The write cursor advances by exactly 1, so wrap by COMPARISON. See
-            // RingKernelMagnitude for why a `%` on _rawSize is expensive here.
+            // The write cursor advances by exactly 1, so wrap by COMPARISON. A `%` per sample
+            // would be a division, because _rawSize isn't a constant or a power of two.
             int idx = Mod(_writePos, _rawSize);
             foreach (var s in chunk)
             {
@@ -621,12 +573,15 @@ public sealed class JuceConstantQ
     {
         int slot = Mod(frame, _ringFrames);
         var col = _ring[slot];
+        // EmitReadyFrames only gets here when the whole window is in the ring, so it is one or
+        // two pieces of it.
+        int start = Mod(center - _maxHalf, _rawSize);
+        int first = Math.Min(_window.Length, _rawSize - start);
+        System.Array.Copy(_raw, start, _window, 0, first);
+        System.Array.Copy(_raw, 0, _window, first, _window.Length - first);
+        _kernels.Magnitudes(_window, col);
         float sum = 0;
-        for (int p = 0; p < _totalBins; p++)
-        {
-            col[p] = RingKernelMagnitude(center, p);
-            if (p >= SubOctaveBins) sum += col[p];   // CHARTED bins only (see SubOctaveBins)
-        }
+        for (int p = SubOctaveBins; p < _totalBins; p++) sum += col[p];   // CHARTED bins only (see SubOctaveBins)
         _ringEnergy[slot] = sum;
         _ringNewest = frame;
         _ringOldest = Math.Max(_ringOldest, frame - _ringFrames + 1);
@@ -667,46 +622,6 @@ public sealed class JuceConstantQ
         float q95 = _idleScratch[(int)((1f - NoisePercentile) * (_idleCount - 1))];
         _idleSteady = q95 <= IdleSteadyRatio * q05;
         if (_idleSteady) _idleFloor = q05;
-    }
-
-    /// <summary>
-    /// One bin's centered kernel against the raw ring.
-    /// <para><b>The ring wrap is hoisted out of the tap loop on purpose — do not put a
-    /// <c>%</c> back in.</b> The tap index advances by exactly 1, so one <see cref="Mod"/>
-    /// per (bin, frame) plus a compare-and-reset per tap is equivalent to a modulo per tap,
-    /// and vastly cheaper: <c>_rawSize</c> is a runtime field that is NOT a power of two
-    /// (12,548 at the shipping config), and the dividend is a <c>long</c> on an unbounded
-    /// stream axis, so the JIT can neither use a magic-number reciprocal nor narrow it — it
-    /// emits a hardware integer division. That was ~4.3·10⁵ divisions per frame, ~7.5·10⁷/s
-    /// at hop 256 / 44.1 kHz, on the live-play path; the hoist removes ~3,000× of them
-    /// (144 per frame instead of 434,500). Taps are visited in the identical order with the
-    /// identical values, so the output is bit-for-bit unchanged — pinned by
-    /// <c>JuceConstantQRingWrapTests</c>.</para>
-    /// <para>(<c>JuceGuitarAnalyzer.WriteToRing</c>/<c>ReadRing</c> do use a <c>%</c>, and
-    /// that is fine: their <c>RingSize</c> is a compile-time power-of-two constant and the
-    /// dividend is cast to <c>ulong</c> first, so RyuJIT lowers it to a single <c>and</c>.)</para>
-    /// </summary>
-    private float RingKernelMagnitude(long center, int physicalBin)
-    {
-        var re = _kernelRe[physicalBin];
-        var im = _kernelIm[physicalBin];
-        int half = _halfLen[physicalBin];
-        long start = center - half;
-        int idx = Mod(start, _rawSize);
-        long oldest = _writePos - _rawSize;
-        float sr = 0, si = 0;
-        for (int n = 0; n < re.Length; n++)
-        {
-            long abs = start + n;
-            if (abs >= _startPos && abs < _writePos && abs >= oldest)
-            {
-                float x = _raw[idx];
-                sr += x * re[n];
-                si += x * im[n];
-            }
-            if (++idx == _rawSize) idx = 0;
-        }
-        return Finite(MathF.Sqrt(sr * sr + si * si));
     }
 
     // ─── Unified read surface (consumed by JuceChartVerifier) ──────────────

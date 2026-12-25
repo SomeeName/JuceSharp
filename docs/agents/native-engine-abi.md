@@ -109,6 +109,30 @@ bounded and lossless; sustained back-pressure surfaces as `room == 0`, and the
 drop is accounted on the PRODUCER side (`dca_engine_get_midi_timing_stats`'
 `dropped`), which is where a diagnostician should look.
 
+## ABI v55 — several sources seek in one step (DotCharter #2198)
+
+- `dca_engine_seek_sources(engine, sources, count, seconds, play)` moves all
+  sources between two audio blocks, and starts them there when `play` is set. A
+  host that seeks a song and its stems one by one can have a block run in the
+  middle: the sources moved before it are then one block ahead of the others until
+  the next seek, and bleed between separated stems no longer cancels.
+- **The callback never waits for a seek.** `SeekGate` (`src/SeekGate.h`, atomics
+  only) numbers each move, and the moved sources carry the number. While they move,
+  the callback leaves exactly these sources out: they are silent for that block and
+  their position stands still. Everything else plays on, also when the seek thread
+  stops in the middle. The seek waits for the running block, at most 250 ms.
+- When only some stems of a group move, the others play on at normal speed and pitch.
+  At another speed or pitch the shared stretcher holds audio of all of them and is
+  reset by the seek, so the whole group is left out until the seek is done
+  (`RtSeekOfSomeSlowedStemsStartsThemWithTheSong`).
+- Every argument is checked before anything moves. A source of another engine is
+  `DCA_ERR_INVALID_ARG`.
+- Evidence: `RtSeekOfSeveralSourcesKeepsThemTogether` plays pairs of sources with
+  opposite signs and seeks them while blocks run; the output has to stay exactly
+  zero. With single seeks it doesn't. `RtSeekThatStopsLeavesOnlyItsSourcesOut` and
+  `RtSeekThatStopsLeavesOnlyItsStemsOut` stop a seek in the middle. `AbiV55Tests` pins the export, the refusals
+  and the positions.
+
 ## ABI v54 — the time stretcher's own latency (DotCharter #1239)
 
 - `dca_source_get_stretcher_latency_samples(source, out_samples)` reports how
@@ -217,6 +241,16 @@ drop is accounted on the PRODUCER side (`dca_engine_get_midi_timing_stats`'
   snapshot goes to 0 Hz as before and the app's reopen opens a fresh device. Off
   while the ASIO control panel is up or the lifecycle lock is held.
   `RtDeviceSilenceWatchClosesOnlyAStoppedDevice`.
+- **`dca_engine_enumerate_*_devices` scans on the caller's thread, into
+  lists of its own (DotCharter #2213).** The app scans every 30 s, and the message
+  thread draws the plug-in editors, so a scan must never run there or wait for it.
+  It must not use the manager's types either: a scan empties their lists while an
+  open reads them. And it must not make JUCE's WASAPI or DirectSound types at all
+  (`src/DeviceList.cpp` asks Windows itself): each has a timer that starts when a
+  device comes or goes, and its callback on the message thread would refill the
+  list while the scan reads or deletes the type. So the manager doesn't learn of a new device from this scan,
+  and `dca_engine_reconfigure` rescans when it doesn't know the name.
+  `RtDeviceScanLeavesTheMessageThreadAlone`.
 - **Not on the audio path:** no callback code changed. `AbiV52Tests` (export,
   null handle, the render clock restarts from zero, which only a new device
   session does, then runs again, engine state kept, a stopped engine is
@@ -497,9 +531,8 @@ drop is accounted on the PRODUCER side (`dca_engine_get_midi_timing_stats`'
   paid ~0.3-0.9 s for it. A host now writes the converted song once and opens that.
 - **Bit-identical by construction, not by tolerance.** `dotcharter::convertFileForDevice`
   (`AudioEngine.cpp`) runs the preload's own steps: the same formats (basic +
-  `.wem`), the shared `decodeWholeReader`, the shared `loadWillUpsample` gate,
-  the same `upsampleDecodedBuffer` call and the same `Int16PreloadSource`
-  quantiser. **Change one of these and the other changes with it, or the cached
+  `.wem`) and the shared `preload::decodeSong`, which holds the
+  `loadCanConvert` gate, the conversion and the `Int16PreloadSource` quantiser. **Change one of these and the other changes with it, or the cached
   file stops matching.** What it writes (`src/DeviceRateWav.h`):
   - **Exactly what the preload holds, at 16 bits:** its int16 samples as PCM, and
     its step in a `dcps` chunk between `fmt ` and `data` (`u32 version 1 | f32 step |
@@ -514,7 +547,7 @@ drop is accounted on the PRODUCER side (`dca_engine_get_midi_timing_stats`'
 - **Every reader honours the step.** `TransportSource::openFile/openMemory` probe
   the chunk: the preload adopts it, or -- when the device is at a HIGHER rate than
   the file -- scales the decode by `step x 32768` before converting again
-  (`applyStoredStepBeforeConversion`, shared with the converter); the STREAMING
+  (the `gain` of `preload::decodeSong`, shared with the converter); the STREAMING
   path (budget exhausted) wraps the reader in `devwav::StoredStepGainSource`. The
   waveform, `dca_decode_audio_file`, the stem separator and managed `WavIo.Read`
   scale too. Any other reader hears an ordinary 16-bit WAV up to ~1.3 dB quiet.

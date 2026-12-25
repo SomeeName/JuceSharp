@@ -7,6 +7,81 @@ The version lives in `Directory.Build.props` at the repository root (one
 it requires, because the managed wrapper demands exact equality and refuses a
 stale `juce_sharp.dll`.
 
+## 1.7.0 (2026-12-26)
+
+**ABI v55.**
+
+- **A damaged NAM capture is noticed** - when a capture can't be loaded, `namamp`
+  unloads the one before it and passes the sound through. The new read-only
+  parameters `loading` and `loadFailed` say so. Switching between two working
+  captures fades from one to the other without a gap or a click, and at rates
+  other than the capture's own the first moments after a load no longer have a
+  gap. A file with too few weights or with extreme nesting counts as damaged
+  (DotCharter #2333).
+- **A song and its stems seek in one step** - `dca_engine_seek_sources` (and
+  `JuceAudioEngine.SeekTogether`) moves several sources, and starts them, between
+  two audio blocks. With one call per source a block could run in the middle and
+  leave the stems one block apart until the next seek. The audio callback never
+  waits for it: a block that falls into the seek leaves these sources out and
+  plays everything else (DotCharter #2198).
+- **JUCE 9.0.7** (from 9.0.3) - JUCE now checks malformed WAV, AIFF, FLAC, Ogg
+  Vorbis, XML and JSON input and bad data from VST3 plug-ins. It also fixes
+  MIDI device disconnects on Windows, WASAPI devices that only have inputs, and
+  the size of some plug-in windows when they are reopened on a scaled display.
+  Well-formed audio files decode exactly as before.
+- **NeuralAudio 0.2.0** (from 0.1.3) - NAM captures take a little over half the
+  processing time and sound the same. NAM's "Linear" and "Sequential" captures
+  load too.
+- **Microsoft.Extensions.Logging.Abstractions 10.0.16** (from 10.0.12) in
+  `JuceSharp` and `JuceSharp.StemSeparation`. The packages still target .NET 10,
+  so .NET 10 and .NET 11 apps can both use them. The Avalonia example moves to
+  Avalonia 12.2.2.
+- **The sandbox host reports the instrument's latency again** - the reply of
+  `juce_vst_host.exe` to `prepare` has the `latency` of the loaded instrument in
+  samples, because many plug-ins report another number at another sample rate.
+  The field is missing when no instrument is loaded (DotCharter #2057). No ABI
+  change.
+- **Songs and stems load faster and need less memory meanwhile** - a file is
+  read, converted to the device rate and packed to 16 bits in pieces, on several
+  threads at once. Six stems of 5 minutes load in about half the time on a
+  device at another sample rate, and the peak memory drops from 2.0 GB to
+  1.4 GB (96 kHz device) or 0.8 GB (48 kHz device). Every sample of an
+  intact file is the same as before (DotCharter #2198).
+- **One long WAV, FLAC or Ogg song is decoded by up to four readers at once**,
+  which about halves its load time once more. The samples stay the same: each
+  reader is compared with the one before it, which decodes the part again when
+  they differ. All songs that load together use at most half of the CPUs
+  (DotCharter #2198).
+- **Loaded songs and stems need less memory** - a few seconds after loading they
+  are packed without loss in the background, when that saves at least an eighth.
+  Opening takes as long as before, and playing goes on with the same samples
+  (DotCharter #2214).
+- **Stem separation needs less memory at the end** - stems are converted back to
+  the song's sample rate one after the other, and each is let go before the next
+  (DotCharter #2214).
+- **The tone rig needs less CPU, with the same output bit for bit** - `cab`,
+  `amp`, `rsamp` and `acousticsim` compute left and right once while both
+  channels are the same, the cab computes two samples at once, the master
+  limiter skips its peak detection while the audio is too quiet to need it, and
+  `droptune` searches four periods at once and none in silence (DotCharter #2212).
+- **Device lists scan the hardware once instead of twice**, an ASIO scan no
+  longer walks the whole registry, and a driver that was already found isn't
+  logged again on each scan. The engine's device lists no longer come from the
+  device manager, so a scan can't empty a list that an open is reading, and
+  plug-in editors keep drawing meanwhile (DotCharter #2213).
+- **A damaged FLAC or WEM song plays on after the damage** when it ended the
+  read: the rest used to be silent, now the next piece of about 3 seconds seeks
+  past it. An error the WEM decoder throws still makes the open fail
+  (DotCharter #2198).
+- **Pitch and spectrum in a fraction of the CPU time, with exactly the same
+  results** (DotCharter #2207). `JuceChromaticTuner` compares 32 lags at once and
+  stops at the first dip: 0.04 ms instead of about 0.8 ms for a 2048-sample window.
+  `JuceConstantQ` applies the kernels of 16 bins at once: 13 ms instead of 100
+  to 170 ms per second of audio with the live settings. `JuceFft` is about twice
+  as fast at 2048 to 16384 points. Instances of `JuceConstantQ` with the same
+  settings share their kernels, so only the first one takes about 25 ms to build.
+  The last table stays in memory (9 MB). No ABI change.
+
 ## 1.6.0 (2026-12-14)
 
 **ABI v54.**

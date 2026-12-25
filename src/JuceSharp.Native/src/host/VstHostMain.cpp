@@ -39,6 +39,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -693,8 +694,18 @@ private:
                 const int sr  = (int) obj->getProperty("sr");
                 const int blk = (int) obj->getProperty("block");
                 juce::String err;
-                onMessageThread([&] { err = prepareAll(sr, blk); });
-                reply(err.isEmpty(), nullptr, err);
+                std::optional<int> latency;
+                onMessageThread([&]
+                {
+                    err = prepareAll(sr, blk);
+                    if (err.isEmpty()) latency = instrumentLatency();
+                });
+                // Many instruments report another latency at another rate. The field is
+                // missing when no instrument is loaded.
+                reply(err.isEmpty(), [&](juce::DynamicObject& r)
+                {
+                    if (latency) r.setProperty("latency", *latency);
+                }, err);
                 return;
             }
             if (op == "load")
@@ -971,6 +982,13 @@ private:
             instrument_->instance->prepareToPlay((double) sampleRate_, blockSize_);
         }
         return {};
+    }
+
+    // Message thread only.
+    std::optional<int> instrumentLatency() const
+    {
+        if (instrument_ == nullptr || instrument_->instance == nullptr) return std::nullopt;
+        return std::max(0, instrument_->instance->getLatencySamples());
     }
 
     HostedPlugin* findSlot(const juce::String& slotId)

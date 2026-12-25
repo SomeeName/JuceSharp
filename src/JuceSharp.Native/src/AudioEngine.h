@@ -12,12 +12,14 @@
 #include "DeviceSilenceWatch.h"
 #include "ExternalProcessInsert.h"
 #include "Int16PreloadSource.h"
+#include "PreloadPacker.h"
 #include "LoadResampler.h"
 #include "PolyphaseStreamSource.h"
 #include "MasterLimiter.h"
 #include "MirrorOutput.h"
 #include "RemoteVstBridge.h"
 #include "RtDiag.h"
+#include "SeekGate.h"
 #include "SeqlockClock.h"
 #include "dotcharter_vst_bridge.h"
 #include "dsp/DspChain.h"
@@ -40,6 +42,8 @@
 #include <vector>
 
 namespace dotcharter {
+
+namespace preload { struct OpenAgain; }
 
 class TransportSource;
 
@@ -175,6 +179,11 @@ public:
     /// longer the song's continuation (JuceSharp #32). Control thread; the
     /// stems move one by one, so this cannot be one step with their seeks.
     void   resetStemGroupStretcher();
+
+    /// Moves the sources, and with `play` starts them, between two audio blocks.
+    /// Control thread.
+    void   seekSources(TransportSource* const* sources, int count, double seconds, bool play);
+    SeekGate& seekGate() noexcept { return seekGate_; }
 
     // --- Input monitoring -------------------------------------------------
     /// Output gain for live input passed through to the device output (0..N).
@@ -541,9 +550,10 @@ public:
     /// written, or 0 when the request is out of range.
     int  readEqSpectrum(float* destDb, int binCount) noexcept;
 
-    /// Enumerate devices using THIS engine's already-initialised AudioDeviceManager.
-    /// Safe to call after start() because we reuse the open driver/types instead
-    /// of constructing a parallel manager (which would crash exclusive-mode ASIO drivers).
+    /// Enumerate devices, with the open device's numbers filled in. Safe from any
+    /// thread, also while a device is open or being opened: it scans device types
+    /// of its own and opens no driver. So the message thread, which draws the
+    /// plug-in editors, never waits for the regular scan.
     /// One body, `isInput` selects the direction — the two used to be a
     /// copy-paste pair differing only in that flag. The thin wrappers keep the
     /// call sites reading the way they always did.
@@ -632,6 +642,7 @@ public:
     struct DeviceSnapshot
     {
         int sampleRate, blockFrames, outputLatency, outputChannels, inputChannels;
+        int typeHash;   ///< hashCode() of the name of the device's type
         bool open;
     };
     DeviceSnapshot deviceSnapshot() const noexcept
@@ -641,6 +652,7 @@ public:
                  snapOutputLatency_.load(std::memory_order_relaxed),
                  snapOutputChannels_.load(std::memory_order_relaxed),
                  snapInputChannels_.load(std::memory_order_relaxed),
+                 snapTypeHash_.load(std::memory_order_relaxed),
                  snapDeviceOpen_.load(std::memory_order_relaxed) };
     }
     /// Device thread only (audioDeviceAboutToStart / audioDeviceStopped).
@@ -651,6 +663,7 @@ public:
         snapOutputLatency_.store(device->getOutputLatencyInSamples(),   std::memory_order_relaxed);
         snapOutputChannels_.store(device->getOutputChannelNames().size(), std::memory_order_relaxed);
         snapInputChannels_ .store(device->getInputChannelNames().size(),  std::memory_order_relaxed);
+        snapTypeHash_     .store(device->getTypeName().hashCode(),      std::memory_order_relaxed);
         snapDeviceOpen_   .store(true,                                  std::memory_order_relaxed);
         // Released last: a reader that sees a non-zero rate sees the rest.
         snapSampleRate_   .store((int) device->getCurrentSampleRate(),  std::memory_order_release);
@@ -662,6 +675,7 @@ public:
         snapOutputLatency_.store(0,     std::memory_order_relaxed);
         snapOutputChannels_.store(0,    std::memory_order_relaxed);
         snapInputChannels_ .store(0,    std::memory_order_relaxed);
+        snapTypeHash_     .store(0,     std::memory_order_relaxed);
         snapSampleRate_   .store(0,     std::memory_order_release);
     }
 
@@ -1111,10 +1125,14 @@ private:
             // scope and the render clock has already moved on.
             owner_.bridgeBlockStartFrame_ = blockStartFrame;
 
-            // Playback output first.
-            owner_.player_.audioDeviceIOCallbackWithContext(in, numInputChannels,
-                                                            out, numOutputChannels,
-                                                            numSamples, ctx);
+            // Playback output first. Leaves out the sources that a seek of several
+            // sources (seekSources) is moving right now; never waits for it.
+            {
+                const SeekGate::Block block(owner_.seekGate_);
+                owner_.player_.audioDeviceIOCallbackWithContext(in, numInputChannels,
+                                                                out, numOutputChannels,
+                                                                numSamples, ctx);
+            }
 
             // Render clock (ABI v26). Publish IMMEDIATELY after the transport
             // pull — not at the end of the callback. Both this counter and a
@@ -1935,11 +1953,13 @@ private:
     std::atomic<int>  snapOutputChannels_{ 0 };
     std::atomic<int>  snapInputChannels_ { 0 };
     std::atomic<bool> snapDeviceOpen_    { false };
+    std::atomic<int>  snapTypeHash_      { 0 };
 
     juce::AudioDeviceManager   deviceManager_;
     juce::AudioFormatManager   formatManager_;
     juce::TimeSliceThread      readThread_{ "DotCharter.AudioReadAhead" };
     std::atomic<int64_t>       preloadedBytes_{0};
+    PreloadPacker              preloadPacker_{ [this](int64_t bytes) { releasePreloadBytes(bytes); } };
     juce::MixerAudioSource     mixer_;
     juce::AudioSourcePlayer    player_;
     EngineCallback             callback_{*this};
@@ -1973,6 +1993,9 @@ private:
     // through the source's bypassed Rubber Band stretcher); the shared
     // stemGroupStretcher_ applies tempo/pitch to the SUM and feeds mixer_.
     std::mutex                                       stemGroupMutex_;
+    /// Keeps the callback off the sources seekSources moves. One move at a time:
+    /// the control side runs under stemGroupMutex_, which the callback never takes.
+    SeekGate                                         seekGate_;
     std::unique_ptr<juce::MixerAudioSource>          stemSubMixer_;
     std::unique_ptr<class StemPositionableSource>    stemPositionable_;
     std::unique_ptr<class RubberBandAudioSource>     stemGroupStretcher_;
@@ -3929,6 +3952,8 @@ public:
     void releasePreloadBytes(int64_t bytes) noexcept;
     /// Ceiling for the above, derived from the machine rather than hard-coded.
     static int64_t preloadBudgetBytes() noexcept;
+    /// Packs loaded songs in the background and lowers their charge.
+    PreloadPacker& preloadPacker() noexcept { return preloadPacker_; }
 
 private:
     /// Resolve the chain a GLOBAL node id belongs to, and its LOCAL id inside
@@ -3979,8 +4004,7 @@ struct DeviceRateConversion
 /// The load-time rate conversion, done once into a file (ABI v43,
 /// dca_convert_audio_for_device). Decodes `src` with the formats every engine
 /// registers and runs the SAME steps TransportSource::tryPreloadIntoMemory
-/// runs at `deviceRate` -- the same decode, dcload::upsampleDecodedBuffer and
-/// the same Int16PreloadSource quantiser -- so opening `dst` on a `deviceRate`
+/// runs at `deviceRate` (preload::decodeSong) -- so opening `dst` on a `deviceRate`
 /// device preloads bit-identical samples. Writes exactly what the preload
 /// holds: its int16 samples as 16-bit PCM plus its step in a dcps chunk
 /// (DeviceRateWav.h), which every open honours -- so a song whose conversion
@@ -4057,9 +4081,9 @@ public:
     /// BufferingAudioSource and therefore no lock on the audio thread.
     bool    isPreloaded()    const noexcept { return memorySource_ != nullptr; }
     /// Decoded bytes this source is holding; 0 when streaming. 16-bit PCM
-    /// (Int16PreloadSource), so frames x channels x 2 -- half what the
-    /// float32 buffer this replaced held (#411).
-    int64_t preloadedBytes() const noexcept { return preloadedBytes_; }
+    /// (Int16PreloadSource), so frames x channels x 2, and less once the
+    /// engine's PreloadPacker has packed it.
+    int64_t preloadedBytes() const noexcept { return memorySource_ != nullptr ? memorySource_->samples()->charged() : 0; }
     /// The preloaded samples (tests and the RT gate); null when streaming.
     const Int16PreloadSource* preloadedSource() const noexcept { return memorySource_.get(); }
     /// Encoded/original bytes still held for the reader's benefit (openMemory
@@ -4088,15 +4112,27 @@ public:
     void setStretcherBypass(bool bypassed) noexcept;
     bool isStretcherBypassed() const noexcept { return stretcherBypassed_.load(std::memory_order_relaxed); }
 
+    /// Makes this source part of the next move through AudioEngine::seekGate.
+    void setSeekTicket(uint32_t ticket) noexcept;
+    /// seekSeconds for AudioEngine::seekSources, which resets the stem group's
+    /// stretcher itself. True when this source plays through that one.
+    bool seekInGroup(double seconds);
+    /// Whether this source was made by `engine`.
+    bool belongsTo(const AudioEngine& engine) const noexcept { return &engine_ == &engine; }
+
 private:
     /// Seek the transport and reset the stretcher(s) in front of it.
     void moveTransportTo(double seconds);
+    /// The same without the stem group's stretcher.
+    void moveOwnTransportTo(double seconds);
     /// False only when `requirePreload` and the reader could not be decoded into
     /// RAM; nothing is wired then (a WEM is never streamed, see the .cpp).
-    bool wireReaderToTransport(bool requirePreload);
+    /// `openAgain` opens the same song for another thread; it may be empty.
+    bool wireReaderToTransport(bool requirePreload,
+                               const preload::OpenAgain& openAgain);
     /// Decode the whole file into RAM and play from there. See the comment
     /// on wireReaderToTransport for why this is not merely an optimisation.
-    bool tryPreloadIntoMemory();
+    bool tryPreloadIntoMemory(const preload::OpenAgain& openAgain);
     /// Build streamBuffer_ + streamResampler_ over `input` for the device rate.
     /// False (both null) when nothing converts or the ratio has no rational
     /// form. Load thread.
@@ -4123,7 +4159,6 @@ private:
     // samples: the float buffer it was quantised from lives only for the
     // length of tryPreloadIntoMemory.
     std::unique_ptr<Int16PreloadSource>                memorySource_;
-    int64_t                                            preloadedBytes_ = 0;
     // Owned bytes for openMemory(); kept alive for the lifetime of the
     // reader because juce::MemoryInputStream does not copy.
     juce::MemoryBlock                                  memoryBytes_;

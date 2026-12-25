@@ -160,6 +160,7 @@ public sealed class FakeJuceAudioEngine : IJuceAudioEngine
     public float MasterLimiterReductionDb { get { Record("MasterLimiterReductionDb"); return default; } }
     public int MasterLimiterLatencySamples { get { Record("MasterLimiterLatencySamples"); return default; } }
     public void SetInstrumentGain(float gain) => Record("SetInstrumentGain");
+    public void SeekTogether(System.Collections.Generic.IReadOnlyList<JuceSharp.JuceAudioSource> sources, System.TimeSpan position, bool play) => Record("SeekTogether");
     public System.Collections.Generic.IReadOnlyList<JuceSharp.JuceAudioDevice> EnumerateOutputDevicesLive() { Record("EnumerateOutputDevicesLive"); return default; }
     public System.Collections.Generic.IReadOnlyList<JuceSharp.JuceAudioDevice> EnumerateInputDevicesLive() { Record("EnumerateInputDevicesLive"); return default; }
     public System.Collections.Generic.IReadOnlyList<string> GetChannelNames(bool isInput, string deviceName = null) { Record("GetChannelNames"); return default; }

@@ -44,20 +44,35 @@ public sealed class VstSandboxSeatEndToEndTests
     private const float Seat0Amplitude = 0.1f;
     private const float Seat1Amplitude = 0.4f;
 
+    /// <summary>
+    /// The reply to <c>prepare</c> carries the latency the instrument reports at the new rate, and no latency at
+    /// all without an instrument. The test plugin reports 1 ms, so its number of samples follows the rate.
+    /// </summary>
+    [NativeAvailableFact]
+    public void PrepareReportsTheLatencyOfTheInstrumentAtTheNewRate()
+    {
+        var (exe, plugin) = RequireChildAndPlugin();
+        var suffix = Guid.NewGuid().ToString("N");
+        var names = new BridgeNames("dcvb_lat_shm_" + suffix, "dcvb_lat_req_" + suffix, "dcvb_lat_resp_" + suffix);
+        using var child = SandboxChild.Start(exe, names, "dcvb_lat_pipe_" + suffix);
+
+        Assert.Null(child.Command("{\"op\":\"prepare\",\"sr\":44100,\"block\":256}"));
+        // A plugin in the chain is not the instrument.
+        child.Load("a", plugin, seat: 0);
+        Assert.Null(child.Command("{\"op\":\"prepare\",\"sr\":48000,\"block\":256}"));
+
+        Assert.Equal(48, child.Command("{\"op\":\"loadInstrument\",\"path\":" + JsonSerializer.Serialize(plugin) + "}"));
+        Assert.Equal(96, child.Command("{\"op\":\"prepare\",\"sr\":96000,\"block\":256}"));
+        Assert.Equal(44, child.Command("{\"op\":\"prepare\",\"sr\":44100,\"block\":256}"));
+
+        child.Command("{\"op\":\"unloadInstrument\"}");
+        Assert.Null(child.Command("{\"op\":\"prepare\",\"sr\":48000,\"block\":256}"));
+    }
+
     [NativeAvailableFact]
     public void ASandboxedSlotProcessesOnlyItsOwnSeat_ThroughTheRealChild()
     {
-        var exe = Path.Combine(AppContext.BaseDirectory, "juce_vst_host.exe");
-        if (!File.Exists(exe)) Assert.Skip($"no juce_vst_host.exe next to the test assembly ({exe})");
-        var plugin = FindTestPlugin();
-        if (plugin is null)
-        {
-            Assert.Skip($"the test-only DcTestHalfGain.vst3 was not built: looked for {TestPluginRelativePath} "
-                        + $"under {AppContext.BaseDirectory} and every folder above it. Build the native target "
-                        + "dc_test_halfgain_plugin (the full native build and the RT gate's juce_sharp_rtcheck "
-                        + "build both produce it); the prebuilt native pair does not include it");
-        }
-
+        var (exe, plugin) = RequireChildAndPlugin();
         var suffix = Guid.NewGuid().ToString("N");
         var names0 = new BridgeNames("dcvb_e2e0_shm_" + suffix, "dcvb_e2e0_req_" + suffix, "dcvb_e2e0_resp_" + suffix);
         var names1 = new BridgeNames("dcvb_e2e1_shm_" + suffix, "dcvb_e2e1_req_" + suffix, "dcvb_e2e1_resp_" + suffix);
@@ -114,6 +129,23 @@ public sealed class VstSandboxSeatEndToEndTests
             child0?.Dispose();
             engine?.Dispose();
         }
+    }
+
+    /// <summary>The real child and the test plugin. Skips the test when one of them was not built.</summary>
+    private static (string Exe, string Plugin) RequireChildAndPlugin()
+    {
+        var exe = Path.Combine(AppContext.BaseDirectory, "juce_vst_host.exe");
+        if (!File.Exists(exe)) Assert.Skip($"no juce_vst_host.exe next to the test assembly ({exe})");
+        var plugin = FindTestPlugin();
+        if (plugin is null)
+        {
+            Assert.Skip($"the test-only DcTestHalfGain.vst3 was not built: looked for {TestPluginRelativePath} "
+                        + $"under {AppContext.BaseDirectory} and every folder above it. Build the native target "
+                        + "dc_test_halfgain_plugin (the full native build and the RT gate's juce_sharp_rtcheck "
+                        + "build both produce it); the prebuilt native pair does not include it");
+        }
+
+        return (exe, plugin);
     }
 
     private sealed record BridgeNames(string Shm, string Request, string Response);
@@ -246,8 +278,10 @@ public sealed class VstSandboxSeatEndToEndTests
             => Command("{\"op\":\"load\",\"slot\":\"" + slot + "\",\"path\":" + JsonSerializer.Serialize(path)
                        + ",\"bypass\":false,\"seat\":" + seat + "}");
 
-        /// <summary>Sends one command (an <c>id</c> is added) and asserts its reply is ok.</summary>
-        public void Command(string json)
+        /// <summary>
+        /// Sends one command (an <c>id</c> is added), asserts its reply is ok and returns the latency in it, if any.
+        /// </summary>
+        public int? Command(string json)
         {
             var id = _nextId++;
             _writer.Write("{\"id\":" + id + "," + json[1..] + "\n");
@@ -259,7 +293,7 @@ public sealed class VstSandboxSeatEndToEndTests
                 if (!root.TryGetProperty("id", out var replyId) || replyId.GetInt32() != id) continue;
                 var ok = root.TryGetProperty("ok", out var okProp) && okProp.GetBoolean();
                 Assert.True(ok, $"the child refused {json}: {line}. Child log: {string.Join(" | ", _log)}");
-                return;
+                return root.TryGetProperty("latency", out var latency) ? latency.GetInt32() : null;
             }
         }
 

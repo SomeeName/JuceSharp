@@ -1,3 +1,7 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+
 namespace JuceSharp.Dsp;
 
 /// <summary>Result of a single tuner detection.</summary>
@@ -83,9 +87,8 @@ public sealed class JuceChromaticTuner
     /// <summary>
     /// Compute the YIN difference function through an FFT autocorrelation
     /// instead of the direct double loop. <b>Opt-in, and NOT bit-identical.</b>
-    /// <para>The direct difference is O(W·τmax) — 2M multiply-adds per 256-sample
-    /// legato hop in <see cref="JuceGuitarAnalyzer"/>, which is the dominant cost
-    /// of the whole offline audio-to-chart pass. The identity
+    /// <para>The direct difference is O(W·τmax), but it compares several lags at once and
+    /// stops at the first dip, so at a window of 2048 the FFT is no longer faster. The identity
     /// <c>d(τ) = r(0..W-τ) + r(τ..W) - 2·r_x(τ)</c> turns it into one real FFT,
     /// one power spectrum and one inverse, with the two energy terms coming from
     /// a cumulative-energy prefix: O(N log N) with N = the next power of two
@@ -105,6 +108,16 @@ public sealed class JuceChromaticTuner
     // Detect runs every 256 samples in the analyzer's legato tracker, so a
     // per-call allocation here is a steady garbage stream on the hot path.
     private readonly float[] _diff;
+
+    // Direct path: _diff is only filled up to _diffReady, because the search stops at the
+    // first dip and a value depends only on shorter lags.
+    private const int BlockLags = 32;
+    private readonly float[] _block = new float[BlockLags];
+    private int   _diffReady;
+    private float _runningSum;
+
+    /// <summary>How many lags the last <see cref="Detect"/> calculated.</summary>
+    internal int LagsCalculated => _diffReady;
 
     // FFT path only; null when UseFftDifference is false, so the default path
     // pays neither the memory nor the constructor time.
@@ -178,15 +191,27 @@ public sealed class JuceChromaticTuner
         if (maxTau <= minTau) return null;
 
         var diff = _diff;
-        if (UseFftDifference) FillDifferenceFft(samples, maxTau);
-        else                  FillDifferenceDirect(samples, maxTau);
+        diff[0]     = 1f;
+        _runningSum = 0f;
+        _diffReady  = 0;
+        if (UseFftDifference)
+        {
+            FillDifferenceFft(samples, maxTau);
+            _diffReady = maxTau;
+        }
 
         int chosen = -1;
         for (int tau = minTau; tau <= maxTau; tau++)
         {
+            FillDifferenceUpTo(samples, tau, maxTau);
             if (diff[tau] < Threshold)
             {
-                while (tau + 1 <= maxTau && diff[tau + 1] < diff[tau]) tau++;
+                while (tau + 1 <= maxTau)
+                {
+                    FillDifferenceUpTo(samples, tau + 1, maxTau);
+                    if (!(diff[tau + 1] < diff[tau])) break;
+                    tau++;
+                }
                 chosen = tau;
                 break;
             }
@@ -217,26 +242,67 @@ public sealed class JuceChromaticTuner
         return new JuceTunerReading(freq, PitchMath.NoteName(midiNearest), octave, cents, confidence, clamped);
     }
 
-    /// <summary>The original O(W·τmax) difference function, UNCHANGED. This is the
-    /// shipped detection path; <see cref="JuceGuitarAnalyzer"/>'s output is pinned
-    /// bit-for-bit against it.</summary>
-    private void FillDifferenceDirect(ReadOnlySpan<float> samples, int maxTau)
+    /// <summary>
+    /// The direct difference function, in blocks of <see cref="BlockLags"/> lags until
+    /// <paramref name="tau"/> is known. This is the shipped detection path, and
+    /// <see cref="JuceGuitarAnalyzer"/>'s output is pinned to its exact bits.
+    /// <para>The lanes hold different lags, and every lag still adds its samples one after
+    /// the other. That gives the bits of the simple double loop. Splitting one lag over
+    /// several lanes or using a fused multiply-add would change them.</para>
+    /// </summary>
+    private void FillDifferenceUpTo(ReadOnlySpan<float> samples, int tau, int maxTau)
     {
-        var diff = _diff;
-        diff[0]  = 1f;
-        float runningSum = 0;
-        for (int tau = 1; tau <= maxTau; tau++)
+        while (_diffReady < tau)
         {
-            float sum = 0;
-            int n = WindowSize - tau;
-            for (int i = 0; i < n; i++)
+            int first = _diffReady + 1;
+            // The lags stay below half the window, so all lags of a block have samples left.
+            int shared = WindowSize - (first + BlockLags - 1);
+            SumBlock(samples[..WindowSize], shared, first, _block);
+            int last = Math.Min(first + BlockLags - 1, maxTau);
+            for (int lag = first; lag <= last; lag++)
             {
-                var delta = samples[i] - samples[i + tau];
-                sum += delta * delta;
+                float sum = _block[lag - first];
+                for (int i = shared; i < WindowSize - lag; i++)
+                {
+                    var delta = samples[i] - samples[i + lag];
+                    sum += delta * delta;
+                }
+                _runningSum += sum;
+                _diff[lag] = _runningSum == 0 ? 1f : sum * lag / _runningSum;
             }
-            runningSum += sum;
-            diff[tau] = runningSum == 0 ? 1f : sum * tau / runningSum;
+            _diffReady = last;
         }
+    }
+
+    // Σ (x[i] - x[i + lag])² over the first count samples, for BlockLags lags from firstLag on.
+    // Reads up to x[count - 1 + firstLag + BlockLags - 1].
+    // AggressiveOptimization: without it the first calls run unoptimized, and vector code is then
+    // slower than a simple loop.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void SumBlock(ReadOnlySpan<float> x, int count, int firstLag, Span<float> sums)
+    {
+        ref float start = ref MemoryMarshal.GetReference(x);
+        var s0 = Vector256<float>.Zero;
+        var s1 = Vector256<float>.Zero;
+        var s2 = Vector256<float>.Zero;
+        var s3 = Vector256<float>.Zero;
+        for (int i = 0; i < count; i++)
+        {
+            var sample = Vector256.Create(Unsafe.Add(ref start, i));
+            ref float delayed = ref Unsafe.Add(ref start, i + firstLag);
+            var d0 = sample - Vector256.LoadUnsafe(ref delayed);
+            var d1 = sample - Vector256.LoadUnsafe(ref delayed, 8);
+            var d2 = sample - Vector256.LoadUnsafe(ref delayed, 16);
+            var d3 = sample - Vector256.LoadUnsafe(ref delayed, 24);
+            s0 += d0 * d0;
+            s1 += d1 * d1;
+            s2 += d2 * d2;
+            s3 += d3 * d3;
+        }
+        s0.CopyTo(sums);
+        s1.CopyTo(sums[8..]);
+        s2.CopyTo(sums[16..]);
+        s3.CopyTo(sums[24..]);
     }
 
     /// <summary>
@@ -285,7 +351,6 @@ public sealed class JuceChromaticTuner
         // cumulative-mean normalisation divides by it. See the loop.
         var runningFloor = prefix[WindowSize] * RunningSumEnergyFloor;
 
-        diff[0] = 1f;
         float runningSum = 0;
         for (int tau = 1; tau <= maxTau; tau++)
         {

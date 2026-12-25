@@ -31,6 +31,26 @@ public sealed class CountedReadTests
         Assert.Equal(new[] { 10, 11, 12 }, items.Take(count));
     }
 
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(3, 1)]
+    [InlineData(CountedReads.DeviceCapacity, 1)]
+    [InlineData(CountedReads.DeviceCapacity + 1, 2)]
+    public void Read_WithAFirstBuffer_AsksASecondTimeOnlyWhenTheListIsLonger(int devices, int expectedCalls)
+    {
+        var calls = 0;
+        var (items, count) = CountedReads.Read<int>((int[]? buf, int cap, out int n) =>
+        {
+            calls++;
+            n = devices;
+            for (var i = 0; i < Math.Min(cap, devices); i++) buf![i] = i;
+            return Ok;
+        }, CountedReads.DeviceCapacity);
+
+        Assert.Equal(expectedCalls, calls);
+        Assert.Equal(Enumerable.Range(0, devices), items.Take(count));
+    }
+
     [Fact]
     public void Read_ListThatKeepsGrowing_StopsAndNeverReportsMoreThanItHolds()
     {

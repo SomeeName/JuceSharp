@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dsp/cores/dcdsp_detail_fir.h"   // the AVX2 check
+
 #include <juce_audio_basics/juce_audio_basics.h>
 
 #include <algorithm>
@@ -358,6 +360,97 @@ inline float dotProduct(const float* a, const float* b, int n) noexcept
 #endif
 }
 
+/// Four dot products at once. out[k] has exactly the bits of
+/// dotProduct(c[k], x[k], n).
+///
+/// One dotProduct mostly waits for its own previous addition. Four of them side
+/// by side don't wait for each other, and each still adds in its own old order,
+/// which is what keeps the bits. Never merge or add accumulators here.
+using DotProducts4Fn = void (*)(const float* const* c, const float* const* x, int n, float* out) noexcept;
+
+inline void dotProducts4Plain(const float* const* c, const float* const* x, int n, float* out) noexcept
+{
+#if DCLOAD_SSE
+    const float *c0 = c[0], *c1 = c[1], *c2 = c[2], *c3 = c[3];
+    const float *x0 = x[0], *x1 = x[1], *x2 = x[2], *x3 = x[3];
+    __m128 a0 = _mm_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;   // dotProduct's s0
+    __m128 b0 = a0, b1 = a0, b2 = a0, b3 = a0;                 // dotProduct's s1
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+    {
+        a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(c0 + i),     _mm_loadu_ps(x0 + i)));
+        a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(c1 + i),     _mm_loadu_ps(x1 + i)));
+        a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(c2 + i),     _mm_loadu_ps(x2 + i)));
+        a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(c3 + i),     _mm_loadu_ps(x3 + i)));
+        b0 = _mm_add_ps(b0, _mm_mul_ps(_mm_loadu_ps(c0 + i + 4), _mm_loadu_ps(x0 + i + 4)));
+        b1 = _mm_add_ps(b1, _mm_mul_ps(_mm_loadu_ps(c1 + i + 4), _mm_loadu_ps(x1 + i + 4)));
+        b2 = _mm_add_ps(b2, _mm_mul_ps(_mm_loadu_ps(c2 + i + 4), _mm_loadu_ps(x2 + i + 4)));
+        b3 = _mm_add_ps(b3, _mm_mul_ps(_mm_loadu_ps(c3 + i + 4), _mm_loadu_ps(x3 + i + 4)));
+    }
+    __m128 s0[4] = { a0, a1, a2, a3 };
+    const __m128 s1[4] = { b0, b1, b2, b3 };
+    for (int k = 0; k < 4; ++k)
+    {
+        int j = i;
+        for (; j + 4 <= n; j += 4)
+            s0[k] = _mm_add_ps(s0[k], _mm_mul_ps(_mm_loadu_ps(c[k] + j), _mm_loadu_ps(x[k] + j)));
+        alignas(16) float lanes[4];
+        _mm_store_ps(lanes, _mm_add_ps(s0[k], s1[k]));
+        float acc = (lanes[0] + lanes[2]) + (lanes[1] + lanes[3]);
+        for (; j < n; ++j) acc += c[k][j] * x[k][j];
+        out[k] = acc;
+    }
+#else
+    for (int k = 0; k < 4; ++k) out[k] = dotProduct(c[k], x[k], n);
+#endif
+}
+
+#ifdef DCDSP_FIR_AVX2
+/// The same with dotProduct's two accumulators as the two halves of one wide
+/// register. No FMA: it rounds once instead of twice, so it would change bits.
+DCDSP_FIR_TARGET_AVX2
+inline void dotProducts4Avx(const float* const* c, const float* const* x, int n, float* out) noexcept
+{
+    const float *c0 = c[0], *c1 = c[1], *c2 = c[2], *c3 = c[3];
+    const float *x0 = x[0], *x1 = x[1], *x2 = x[2], *x3 = x[3];
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+    {
+        a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_loadu_ps(c0 + i), _mm256_loadu_ps(x0 + i)));
+        a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_loadu_ps(c1 + i), _mm256_loadu_ps(x1 + i)));
+        a2 = _mm256_add_ps(a2, _mm256_mul_ps(_mm256_loadu_ps(c2 + i), _mm256_loadu_ps(x2 + i)));
+        a3 = _mm256_add_ps(a3, _mm256_mul_ps(_mm256_loadu_ps(c3 + i), _mm256_loadu_ps(x3 + i)));
+    }
+    const __m256 wide[4] = { a0, a1, a2, a3 };
+    for (int k = 0; k < 4; ++k)
+    {
+        __m128 s0 = _mm256_castps256_ps128(wide[k]);
+        const __m128 s1 = _mm256_extractf128_ps(wide[k], 1);
+        int j = i;
+        for (; j + 4 <= n; j += 4)
+            s0 = _mm_add_ps(s0, _mm_mul_ps(_mm_loadu_ps(c[k] + j), _mm_loadu_ps(x[k] + j)));
+        alignas(16) float lanes[4];
+        _mm_store_ps(lanes, _mm_add_ps(s0, s1));
+        float acc = (lanes[0] + lanes[2]) + (lanes[1] + lanes[3]);
+        for (; j < n; ++j) acc += c[k][j] * x[k][j];
+        out[k] = acc;
+    }
+    _mm256_zeroupper();
+}
+#endif
+
+inline DotProducts4Fn pickDotProducts4() noexcept
+{
+#ifdef DCDSP_FIR_AVX2
+    if (dcdsp::detail::firCpuHasAvx2()) return &dotProducts4Avx;
+#endif
+    return &dotProducts4Plain;
+}
+
+/// Chosen once, when the program loads.
+inline const DotProducts4Fn kDotProducts4 = pickDotProducts4();
+
 /// Number of output frames a conversion of `inFrames` at L:M yields. Kept
 /// identical to what the windowed-sinc path produced so the preload budget,
 /// the reported length in seconds and every seek are unchanged.
@@ -367,10 +460,15 @@ inline long long outputFrameCount(long long inFrames, int l, int m) noexcept
     return (long long) std::llround((double) inFrames * (double) l / (double) m);
 }
 
-/// One channel, output frames [begin, end). Reads outside the input read as
-/// zero (never as a wrap of the song's tail onto its head).
+/// One channel, output frames [begin, end), written to out[0 .. end - begin).
+/// `in[0]` is input frame `inFirst`; it must reach every input frame the range
+/// needs (inputRangeFor). Frames before 0 and from `inFrames` on read as zero
+/// (never as a wrap of the song's tail onto its head).
+///
+/// An output frame depends on nothing but its input window, so any split into
+/// ranges gives the same bits.
 inline void resampleChannelRange(const PolyphaseKernel& k, int l, int m,
-                                 const float* in, long long inFrames,
+                                 const float* in, long long inFirst, long long inFrames,
                                  float* out, long long begin, long long end) noexcept
 {
     const int taps = k.taps();
@@ -387,13 +485,39 @@ inline void resampleChannelRange(const PolyphaseKernel& k, int l, int m,
     int       p    = (int) (q - i * (long long) l);
     long long base = i - half;
 
-    for (long long n = begin; n < end; ++n)
+    const auto step = [&]() noexcept
     {
-        const float* c = k.phase(p);
+        base += mWhole;
+        p    += mFrac;
+        if (p >= l) { p -= l; ++base; }
+    };
 
+    const long long count = end - begin;
+    long long n = 0;
+    while (n < count)
+    {
+        // Four at a time while even the last window of the four fits. Windows
+        // only move forward, by at most mWhole + 1 frames each.
+        if (count - n >= 4 && base >= 0
+            && base + 3LL * (mWhole + 1) + taps <= inFrames)
+        {
+            const float* c[4];
+            const float* x[4];
+            for (int j = 0; j < 4; ++j)
+            {
+                c[j] = k.phase(p);
+                x[j] = in + (base - inFirst);
+                step();
+            }
+            kDotProducts4(c, x, taps, out + n);
+            n += 4;
+            continue;
+        }
+
+        const float* c = k.phase(p);
         if (base >= 0 && base + taps <= inFrames)
         {
-            out[n] = dotProduct(c, in + base, taps);
+            out[n] = dotProduct(c, in + (base - inFirst), taps);
         }
         else
         {
@@ -401,14 +525,24 @@ inline void resampleChannelRange(const PolyphaseKernel& k, int l, int m,
             const long long s0 = std::max<long long>(0, -base);
             const long long s1 = std::min<long long>((long long) taps, inFrames - base);
             for (long long s = s0; s < s1; ++s)
-                acc += c[(size_t) s] * in[base + s];
+                acc += c[(size_t) s] * in[base + s - inFirst];
             out[n] = acc;
         }
-
-        base += mWhole;
-        p    += mFrac;
-        if (p >= l) { p -= l; ++base; }
+        step();
+        ++n;
     }
+}
+
+/// The input frames [first, last) that output frames [begin, end) read.
+struct InputRange { long long first = 0, last = 0; };
+
+inline InputRange inputRangeFor(int l, int m, long long inFrames, long long begin, long long end) noexcept
+{
+    const long long half = halfTapsFor(l, m);
+    InputRange r;
+    r.first = std::clamp<long long>(begin * m / l - half, 0, inFrames);
+    r.last  = std::clamp<long long>((end - 1) * m / l + half + 1, r.first, inFrames);
+    return r;
 }
 
 /// The kernel for L:M, built once and shared (W4-N17). build(160) evaluates a
@@ -512,8 +646,8 @@ inline bool resampleBufferPolyphase(juce::AudioBuffer<float>& buf,
             if (idx >= chunks.size()) return;
             const Chunk& ch = chunks[idx];
             resampleChannelRange(kernel, l, m,
-                                 buf.getReadPointer(ch.channel), inFrames,
-                                 out.getWritePointer(ch.channel), ch.begin, ch.end);
+                                 buf.getReadPointer(ch.channel), 0, inFrames,
+                                 out.getWritePointer(ch.channel) + ch.begin, ch.begin, ch.end);
         }
     };
 

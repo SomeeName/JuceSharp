@@ -106,6 +106,43 @@ target_compile_features(juce_sharp_device_rate_wav_test PRIVATE cxx_std_17)
 add_test(NAME device_rate_wav COMMAND juce_sharp_device_rate_wav_test)
 set_tests_properties(device_rate_wav PROPERTIES TIMEOUT 120)
 
+# Which lines of an ASIO device scan reach the log.
+add_executable(juce_sharp_asio_scan_lines_test asio_scan_lines_test.cpp)
+target_include_directories(juce_sharp_asio_scan_lines_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(juce_sharp_asio_scan_lines_test PRIVATE juce::juce_core juce::juce_recommended_config_flags)
+target_compile_definitions(juce_sharp_asio_scan_lines_test PRIVATE ${JUCESHARP_CORE_DEFINITIONS})
+target_compile_features(juce_sharp_asio_scan_lines_test PRIVATE cxx_std_17)
+add_test(NAME asio_scan_lines COMMAND juce_sharp_asio_scan_lines_test)
+
+# The piecewise preload decode against the whole-song decode it replaced, bit
+# for bit. JUCE formats only, no device.
+add_executable(juce_sharp_preload_decode_test preload_decode_test.cpp
+    ${CMAKE_SOURCE_DIR}/src/wem/WemVorbisDecoder.cpp
+    ${CMAKE_SOURCE_DIR}/src/wem/WemVorbisEncoder.cpp)
+target_include_directories(juce_sharp_preload_decode_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(juce_sharp_preload_decode_test
+    PRIVATE
+        juce::juce_audio_basics
+        juce::juce_audio_formats
+        juce::juce_core
+        juce::juce_recommended_config_flags)
+target_compile_definitions(juce_sharp_preload_decode_test PRIVATE ${JUCESHARP_CORE_DEFINITIONS})
+target_compile_features(juce_sharp_preload_decode_test PRIVATE cxx_std_17)
+add_test(NAME preload_decode COMMAND juce_sharp_preload_decode_test)
+set_tests_properties(preload_decode PROPERTIES TIMEOUT 300)
+
+# Times the callback with six loaded stems, plain and packed. Run by hand.
+add_executable(juce_sharp_preload_callback_bench EXCLUDE_FROM_ALL preload_callback_bench.cpp)
+target_include_directories(juce_sharp_preload_callback_bench PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(juce_sharp_preload_callback_bench
+    PRIVATE
+        juce::juce_audio_basics
+        juce::juce_audio_formats
+        juce::juce_core
+        juce::juce_recommended_config_flags)
+target_compile_definitions(juce_sharp_preload_callback_bench PRIVATE ${JUCESHARP_CORE_DEFINITIONS})
+target_compile_features(juce_sharp_preload_callback_bench PRIVATE cxx_std_17)
+
 # Header-only in-house DSP regressions: deterministic, no device or JUCE startup.
 add_executable(juce_sharp_tone_regressions dsp/tone_regressions.cpp ${JUCESHARP_RIG_FACTORY_SOURCES})
 target_compile_definitions(juce_sharp_tone_regressions PRIVATE DOTCHARTER_DSP_NEURAL=0)
@@ -198,6 +235,20 @@ if(MSVC)
     target_compile_options(juce_sharp_limiter_true_peak_test PRIVATE /O2)
 endif()
 add_test(NAME limiter_true_peak COMMAND juce_sharp_limiter_true_peak_test)
+
+# The faster paths of the cab filter, the twin channels, the limiter and the
+# drop-tune period search against the plain ones, bit for bit. The debug CRT is
+# there for its allocation hook.
+add_executable(juce_sharp_same_bits_test dsp/same_bits_test.cpp)
+target_include_directories(juce_sharp_same_bits_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_features(juce_sharp_same_bits_test PRIVATE cxx_std_17)
+if(MSVC)
+    set_property(TARGET juce_sharp_same_bits_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreadedDebugDLL")
+    target_compile_options(juce_sharp_same_bits_test PRIVATE /O2)
+    target_compile_definitions(juce_sharp_same_bits_test PRIVATE _DEBUG)
+endif()
+add_test(NAME same_bits COMMAND juce_sharp_same_bits_test)
+set_tests_properties(same_bits PROPERTIES TIMEOUT 300)
 
 # Dual-IR convolution: impulse numerics, compatibility and callback allocation.
 add_executable(juce_sharp_dualcab_test dualcab_test.cpp ${JUCESHARP_RIG_FACTORY_SOURCES})

@@ -301,18 +301,29 @@ public:
         float blockMinGain = 1.0f;
         const int L = lookahead_;
 
+        // The true peaks of frames [runStart, runEnd).
+        float peaks[dcdsp::TruePeakDetector::kMaxRun];
+        int runStart = 0, runEnd = 0;
+
         for (int i = 0; i < numSamples; ++i)
         {
             // --- TRUE peak of the incoming frames (rule 6) ----------------
-            float peak = 0.0f;
-            for (int ch = 0; ch < numChannels; ++ch)
+            // Taken for a run of frames at once, before the run's first output
+            // sample replaces its input.
+            if (i == runEnd)
             {
-                const float* p = out[ch];
-                if (p == nullptr) continue;
-                const float a = tp_.push(ch, p[i]);
-                if (a > peak) peak = a;
+                const int run = std::min(numSamples - i, dcdsp::TruePeakDetector::kMaxRun);
+                if (passQuietRun(out, numChannels, i, run, ceilingLin))
+                {
+                    i += run - 1;
+                    runEnd = i + 1;
+                    continue;
+                }
+                detectRun(out, numChannels, i, run, peaks);
+                runStart = i;
+                runEnd = i + run;
             }
-            tp_.advance();
+            const float peak = peaks[i - runStart];
 
             // A non-finite sample cannot reach here in the shipping path (the
             // scrub runs immediately above), but a target computed from one
@@ -382,6 +393,68 @@ public:
     }
 
 private:
+    /// The loudest channel's true peak for each of n frames from `first` on.
+    void detectRun(float* const* out, int numChannels, int first, int n, float* peaks) noexcept
+    {
+        std::fill(peaks, peaks + n, 0.0f);
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            if (out[ch] == nullptr) continue;
+            float own[dcdsp::TruePeakDetector::kMaxRun];
+            tp_.pushRun(ch, out[ch] + first, n, own);
+            for (int i = 0; i < n; ++i)
+                if (own[i] > peaks[i]) peaks[i] = own[i];
+        }
+        tp_.advanceRun(n);
+    }
+
+    /// Frames that cannot reach the ceiling while the gain rests at 1: the full
+    /// path would give every one of them gain 1, so they only go through the
+    /// delay line. False, and nothing changed, when that is not certain.
+    bool passQuietRun(float* const* out, int numChannels, int first, int n, float ceilingLin) noexcept
+    {
+        const bool resting = released_ == 1.0f && gain_ == 1.0f && boxBelowUnity_ == 0
+            && (dqCount_ == 0 || (dqCount_ == 1 && dqVal_[(size_t) dqHead_] == 1.0f));
+        if (! resting) return false;
+        for (int ch = 0; ch < numChannels; ++ch)
+            if (out[ch] != nullptr && ! tp_.staysBelow(ch, out[ch] + first, n, ceilingLin)) return false;
+
+        const int L = lookahead_;
+        for (int ch = 0; ch < numChannels; ++ch)
+        {
+            float* p = out[ch];
+            if (p == nullptr) continue;
+            p += first;
+            tp_.skipRun(ch, p, n);
+            float* line = delay_.data() + (size_t) ch * (size_t) L;
+            int slot = writePos_;
+            for (int i = 0; i < n; )
+            {
+                const int stretch = std::min(n - i, L - slot);
+                for (const int end = i + stretch; i < end; ++i, ++slot)
+                {
+                    float v = line[slot];
+                    line[slot] = p[i];
+                    if (v >  ceilingLin) v =  ceilingLin;
+                    if (v < -ceilingLin) v = -ceilingLin;
+                    p[i] = v;
+                }
+                if (slot == L) slot = 0;
+            }
+        }
+        tp_.advanceRun(n);
+        writePos_ = (writePos_ + n) % L;
+
+        // What n pushes of 1 leave in the hold and in the box average.
+        sampleIdx_ += n;
+        dqCount_ = 1;
+        dqVal_[(size_t) dqHead_] = 1.0f;
+        dqIdx_[(size_t) dqHead_] = sampleIdx_ - 1;
+        boxPos_ = (boxPos_ + n) % (int) box_.size();
+        boxSum_ = (double) box_.size();
+        return true;
+    }
+
     void resetGain() noexcept
     {
         gain_ = 1.0f;

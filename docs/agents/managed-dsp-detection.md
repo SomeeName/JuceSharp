@@ -141,7 +141,8 @@ The transform now has three paths: **radix-2** for a power of two, **radix-3** f
 MDX-Net's shipping `nFft = 6144` constructible at all; it threw on its first chunk
 from the MathNet → `JuceFft` migration until that landed, because MathNet had
 Bluestein and this did not. Measured per forward transform: **4096 radix-2 = 55 µs,
-6144 radix-3 = 110 µs, 6144 Bluestein = 526 µs** — so a power of two is still the
+6144 radix-3 = 110 µs, 6144 Bluestein = 526 µs** (before #2207, which made the
+power-of-two transform about twice as fast at 2048 to 16384 points) — so a power of two is still the
 size to pick when you are free to pick one, and the doc on any `fftSize` parameter
 should say "a power of two is the FASTEST case", never "must be a power of two".
 `JuceBeatDetector.FftSize` and `JuceSpectrogramBuilder` were both re-worded on that

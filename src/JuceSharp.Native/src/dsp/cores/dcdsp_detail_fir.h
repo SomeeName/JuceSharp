@@ -140,6 +140,52 @@ inline float firDotAvx2(const float* a, const float* b, int n) {
     return acc;
 }
 
+// out0 and out1 have exactly the bits of firDotAvx2(a0, b, n) and
+// firDotAvx2(a1, b, n). One dot product keeps the CPU waiting for its own
+// additions; two side by side fill that time. Each still adds in its own order
+// over four accumulators, because a different order would change the bits.
+DCDSP_FIR_TARGET_AVX2
+inline void firDot2Avx2(const float* a0, const float* a1, const float* b, int n,
+                        float& out0, float& out1) {
+    __m256 s[2][4];
+    int i = 0;
+    {
+        __m256 p0 = _mm256_setzero_ps(), p1 = p0, p2 = p0, p3 = p0;
+        __m256 q0 = p0, q1 = p0, q2 = p0, q3 = p0;
+        for (; i + 32 <= n; i += 32) {
+            __m256 t = _mm256_loadu_ps(b + i);
+            p0 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + i),      t, p0);
+            q0 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + i),      t, q0);
+            t = _mm256_loadu_ps(b + i + 8);
+            p1 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + i + 8),  t, p1);
+            q1 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + i + 8),  t, q1);
+            t = _mm256_loadu_ps(b + i + 16);
+            p2 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + i + 16), t, p2);
+            q2 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + i + 16), t, q2);
+            t = _mm256_loadu_ps(b + i + 24);
+            p3 = _mm256_fmadd_ps(_mm256_loadu_ps(a0 + i + 24), t, p3);
+            q3 = _mm256_fmadd_ps(_mm256_loadu_ps(a1 + i + 24), t, q3);
+        }
+        s[0][0] = p0; s[0][1] = p1; s[0][2] = p2; s[0][3] = p3;
+        s[1][0] = q0; s[1][1] = q1; s[1][2] = q2; s[1][3] = q3;
+    }
+    const float* const runs[2] = { a0, a1 };
+    float* const outs[2] = { &out0, &out1 };
+    for (int k = 0; k < 2; ++k) {   // the end of firDotAvx2
+        const float* a = runs[k];
+        int j = i;
+        __m256 sum = _mm256_add_ps(_mm256_add_ps(s[k][0], s[k][1]), _mm256_add_ps(s[k][2], s[k][3]));
+        for (; j + 8 <= n; j += 8)
+            sum = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), sum);
+        __m128 t = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+        t = _mm_add_ps(t, _mm_movehl_ps(t, t));
+        t = _mm_add_ss(t, _mm_shuffle_ps(t, t, 0x1));
+        float acc = _mm_cvtss_f32(t);
+        for (; j < n; ++j) acc += a[j] * b[j];
+        *outs[k] = acc;
+    }
+}
+
 // AVX2 + FMA + the OS actually saving YMM state (a kernel that does not is a
 // silent corrupter, which is what the XGETBV check is for).
 inline bool firCpuHasAvx2() {
@@ -189,13 +235,24 @@ inline float firDot(const float* a, const float* b, int n) {
     return kFirDot(a, b, n);
 }
 
+/// Two dot products with the same taps, each with the bits firDot gives.
+inline void firDot2(const float* a0, const float* a1, const float* b, int n, float& out0, float& out1) {
+#ifdef DCDSP_FIR_AVX2
+    if (kFirDot == &firDotAvx2) { firDot2Avx2(a0, a1, b, n, out0, out1); return; }
+#endif
+    out0 = firDot(a0, b, n);
+    out1 = firDot(a1, b, n);
+}
+
 // Per-channel FIR state (the IR itself lives in the owning core, shared by
 // all channels).
 class FirConvolver {
 public:
     void prepare(int maxTaps) {
-        maxTaps_ = std::max(1, maxTaps);
-        hist_.assign(static_cast<std::size_t>(maxTaps_) * 2, 0.f);
+        // One more than the longest IR: processPair stores the second sample
+        // before it reads the first one's window, which must still be whole.
+        ring_ = std::max(1, maxTaps) + 1;
+        hist_.assign(static_cast<std::size_t>(ring_) * 2, 0.f);
         pos_ = 0;
     }
     void reset() {
@@ -205,18 +262,28 @@ public:
     // revTaps points at the IR stored time-reversed (revTaps[j] = h[n-1-j]);
     // n <= maxTaps passed to prepare().
     float processSample(float x, const float* revTaps, int n) {
-        hist_[static_cast<std::size_t>(pos_)] = x;
-        hist_[static_cast<std::size_t>(pos_) + maxTaps_] = x;
-        const float* w = hist_.data() + pos_ + maxTaps_ - (n - 1);
-        const float y = firDot(w, revTaps, n);
-        if (++pos_ >= maxTaps_) pos_ = 0;
-        return y;
+        return firDot(push(x, n), revTaps, n);
+    }
+    // Two samples in a row, with the bits of two processSample calls.
+    void processPair(float x0, float x1, const float* revTaps, int n, float& y0, float& y1) {
+        const float* w0 = push(x0, n);
+        const float* w1 = push(x1, n);
+        firDot2(w0, w1, revTaps, n, y0, y1);
     }
 
 private:
-    std::vector<float> hist_;   // double-write ring, size 2*maxTaps
-    int maxTaps_ = 1;
-    int pos_     = 0;
+    // Stores one sample and returns the newest n, oldest first.
+    const float* push(float x, int n) {
+        hist_[static_cast<std::size_t>(pos_)] = x;
+        hist_[static_cast<std::size_t>(pos_) + ring_] = x;
+        const float* w = hist_.data() + pos_ + ring_ - (n - 1);
+        if (++pos_ >= ring_) pos_ = 0;
+        return w;
+    }
+
+    std::vector<float> hist_;   // double-write ring, size 2*ring_
+    int ring_ = 1;
+    int pos_  = 0;
 };
 
 // Lanczos-3 resample of a 48 kHz-authored IR to the engine rate. Prepare-time

@@ -321,7 +321,7 @@ public sealed class EngineSurfaceCoverageTests
 
     /// <summary>
     /// The Windows DLL is built with ASIO. Since 2026-09-28 it compiles against
-    /// the ASIO headers JUCE bundles (JUCE 8.0.15+, ASIO SDK 2.3 in 9.0.3, Steinberg's dual licence)
+    /// the ASIO headers JUCE bundles (JUCE 8.0.15+, ASIO SDK 2.3 in 9.0.7, Steinberg's dual licence)
     /// rather than a vendored SDK, so a JUCE bump that dropped them, or a
     /// CMake change that turned <c>JUCE_ASIO</c> off, would ship a build with
     /// no ASIO host and nothing else would fail. JUCE registers the ASIO type

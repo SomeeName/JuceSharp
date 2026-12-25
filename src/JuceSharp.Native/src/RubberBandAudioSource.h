@@ -7,6 +7,8 @@
 #include <mutex>
 #include <vector>
 
+#include "SeekGate.h"
+
 namespace RubberBand { class RubberBandStretcher; }
 
 namespace dotcharter {
@@ -113,6 +115,15 @@ public:
     /// plays on without it.
     void setBypass(bool bypassed);
 
+    /// CONTROL THREAD, before anything plays this source: the gate that leaves it
+    /// out of a block while a seek of several sources moves it.
+    void setSeekGate(const SeekGate& gate) noexcept { seekGate_ = &gate; }
+    SeekGate::Ticket& seekTicket() noexcept { return seekTicket_; }
+
+    /// CONTROL THREAD: whether the next block goes through Rubber Band, which then
+    /// holds audio of the inner. False: blocks are passed through.
+    bool stretches() const noexcept { return stretching_.load() || ! atUnity(); }
+
     /// CONTROL THREAD. Moves the inner through `move` (a transport seek or
     /// stop) and resets the stretcher in ONE step under stretcherMutex_, so
     /// no audio block can run between the two: one that did would either keep
@@ -146,6 +157,8 @@ private:
     const std::atomic<int>*                       engineQuality_ = nullptr;
     bool                                          preparedFaster_ = false;
 
+    /// No rate conversion, speed or pitch change is set.
+    bool atUnity() const noexcept;
     void applyRatiosLocked();
     /// Grows every Rubber Band buffer that a later ratio change could grow
     /// (on the audio thread) to its largest size now, on the control thread,
@@ -189,8 +202,8 @@ private:
     /// stretcher's read-ahead IS the song's next audio, so every block goes
     /// through it — at unity too — until the next reset (JuceSharp #32).
     /// False: reset or freshly built, nothing pushed; the unity fast path may
-    /// run. Touched only under stretcherMutex_.
-    bool                                          stretching_ = false;
+    /// run. Written only under stretcherMutex_.
+    std::atomic<bool>                             stretching_ { false };
     /// Output samples still to drop after a padded start (getStartDelay()).
     int                                           discardRemaining_ = 0;
 
@@ -267,6 +280,8 @@ private:
     std::atomic<float>                            pitchScale_  { 1.0f };
     std::atomic<bool>                             dirty_       { true };
     std::atomic<bool>                             bypass_      { false };
+    const SeekGate*                               seekGate_ = nullptr;
+    SeekGate::Ticket                              seekTicket_  { 0 };
 };
 
 } // namespace dotcharter

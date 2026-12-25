@@ -377,9 +377,8 @@ public sealed class JuceGuitarAnalyzer
     /// <param name="sampleRate">Sample rate of the pushed audio.</param>
     /// <param name="useFastYin">Drive the three internal
     /// <see cref="JuceChromaticTuner"/>s through the FFT difference function. The
-    /// YIN difference is O(W·τmax) and is the dominant cost of the offline
-    /// audio-to-chart pass; the FFT form is a large constant-factor win and agrees
-    /// with the direct one to well under half a cent, but it is NOT bit-identical,
+    /// FFT form agrees with the direct one to well under half a cent. At a window
+    /// of 2048 it is no longer faster than the direct one. It is NOT bit-identical,
     /// so it is opt-in and the default detection path is unchanged. A constructor
     /// parameter, not an init property, because the tuners are built here.</param>
     public JuceGuitarAnalyzer(int sampleRate, bool useFastYin = false)

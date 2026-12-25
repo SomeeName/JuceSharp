@@ -27,7 +27,7 @@ JuceSharp/src/JuceSharp.Native/
 │   ├── Scrub.h, RtDiag.h, Utf8Truncate.h, LatestSnapshot.h
 │   ├── dsp/                    the in-house reorderable tone rig
 │   │   ├── DspChain.h  DspModule.h  DspModuleFactory.cpp/.h
-│   │   ├── NamAmpModule.cpp/.h  RoutingModules.h  Retirement.h
+│   │   ├── NamAmpModule.cpp/.h  NamCaptureFile.h  RoutingModules.h  Retirement.h
 │   │   ├── IrMailbox.h  IrWavLoader.h  Scrub.h
 │   │   └── cores/              63 `dcdsp_*` headers (54 declare a `*Core`)
 │   └── host/
@@ -63,9 +63,9 @@ All four are fetched with `FetchContent` at configure time and pinned:
 
 | Dependency  | Pin | Notes |
 | ----------- | --- | ----- |
-| JUCE        | `9.0.3` (`JUCE_TAG`) | `JUCE_USE_OPUS=0` and `JUCE_USE_MP3AUDIOFORMAT=0` keep the 8.x format set, and `MidiOutputDevice` restores the Win32 MIDI-out retries 9.x dropped — the full list is in `CMakeLists.txt` above `JUCE_TAG`. Configure fails if the JUCE sources are not the tagged version. Source-only, so `DCA_ABI_VERSION` does not move; the DLL still must be rebuilt. |
+| JUCE        | `9.0.7` (`JUCE_TAG`) | `JUCE_USE_OPUS=0` and `JUCE_USE_MP3AUDIOFORMAT=0` keep the 8.x format set, and `MidiOutputDevice` restores the Win32 MIDI-out retries 9.x dropped — the full list is in `CMakeLists.txt` above `JUCE_TAG`. Configure fails if the JUCE sources are not the tagged version. Source-only, so `DCA_ABI_VERSION` does not move; the DLL still must be rebuilt. |
 | Rubber Band | `v4.0.0` (`RUBBERBAND_TAG`) | GPLv2 or commercial. Linking it makes `juce_sharp.dll` GPLv2 unless you hold a commercial licence. |
-| NeuralAudio | `v0.1.3` (`NEURALAUDIO_TAG`) | Only when `DOTCHARTER_DSP_NEURAL=ON` (the default). Pulls NAM Core, RTNeural, Eigen. |
+| NeuralAudio | `v0.2.0` (`NEURALAUDIO_TAG`) | Only when `DOTCHARTER_DSP_NEURAL=ON` (the default). Pulls NAM Core, RTNeural, Eigen, AudioDsp. |
 | demucs.cpp  | sha `f1206e9adeea103aef4a636b9e62297cf1f8e34e` (`DEMUCS_CPP_TAG`) | Only when `DOTCHARTER_STEMS_DEMUCS_CPP=ON` (off by default). OpenBLAS / AOCL / MKL are all forced off. |
 
 Override JUCE with `-DDOTCHARTER_USE_SYSTEM_JUCE=ON -DJUCE_DIR=path/to/JUCE`
@@ -76,7 +76,7 @@ Override JUCE with `-DDOTCHARTER_USE_SYSTEM_JUCE=ON -DJUCE_DIR=path/to/JUCE`
 No SDK is redistributed in this repository — see
 [Building the Native DLL › ASIO](../getting-started/building-native.md#asio).
 There is no wiring beyond `JUCE_ASIO=1` in `JUCESHARP_CORE_DEFINITIONS`: JUCE
-(8.0.15+, 9.0.3 today) bundles the ASIO 2.3 headers (GPLv3 / proprietary dual
+(8.0.15+, 9.0.7 today) bundles the ASIO 2.3 headers (GPLv3 / proprietary dual
 licence) and uses them while `JUCE_ASIO_USE_EXTERNAL_SDK` is at its default of
 0. There is no `ASIO_SDK_DIR` probe and no vendored SDK, so nothing can
 downgrade the build to no-ASIO: `JUCE_ASIO=1` is unconditional and `EngineSurfaceCoverageTests` checks the

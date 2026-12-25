@@ -224,7 +224,7 @@ nesting is kept as-is so the text is byte-identical to what it replaced.
     noisereducer/klon/bigmuff (0.15.2), plus **two Miku vocal stomps** (see
     below) and namamp
     (NAM/AIDA-X neural captures via FetchContent'd NeuralAudio, MIT, pinned to
-    the release tag **v0.1.3**; NOT a pure core — worker-thread model load,
+    the release tag **v0.2.0**; NOT a pure core — worker-thread model load,
     `NamAmpModule.cpp` is the only NeuralAudio TU) (0.16, amp face + SRC in
     0.36 — see the namamp block below), plus autowah (envelope-driven
     CryBaby-voiced funk wah, distinct from envfilter), boost (clean/treble
@@ -480,6 +480,25 @@ nesting is kept as-is so the text is byte-identical to what it replaced.
     read "loaded, no mismatch" over a silent wire (`NativeRtSourceLintTests
     .NamAmpModule_ReportsARenegotiationInFlight_ThroughRateMismatch`);
     `resampling` is the new poll-only diagnostic.
+    **A capture that can't load unloads the one before it** (DotCharter
+    #2333): `loaded` is 0, `loadFailed` is 1 and the sound passes through.
+    `loading` is 1 until the latest request is done. NeuralAudio reads an LSTM's
+    weights past the end of a list that is too short, in `.nam` and in `.aidax`
+    files, and a deeply nested file overflows its stack. So `NamCaptureFile.h`
+    checks every file first.
+    **Switching between two captures has no gap.** The old one plays until the
+    new one is loaded and warmed up, then the callback runs both and fades over
+    in 5 ms. At another rate than the capture's own it runs both for the length
+    of `startFrames` first, because the new one gives silence that long. The
+    worker offers the new capture in `next_`, the callback takes it and says
+    when it is done (`SwitchStep`), then the worker swaps `active_` and sets the
+    step back, in that order. The callback never waits. The worker waits 100 ms
+    for the start and 100 ms for the end, because without a running callback
+    nobody answers.
+    **The rate converters start with exactly the silence they keep back**
+    (`startFrames`). With the fixed 32 frames of before, the output ran dry a
+    few blocks after every load and clicked. All of this is tested in
+    `tests/nam/nam_lifetime.cpp`.
     **The built-in `amp` module's DISPLAY NAME is "Legacy Amp"; its type id is
     still `amp` and must never change** — the id is persisted in every
     `DcRigPreset`, all 83 factory tone presets (70 use `amp`), every saved user
@@ -1022,6 +1041,18 @@ side effect of being retuned.
   product. Pinned by `RtFirDotPicksTheWideKernelAndAgreesWithIt`, which fails
   if the dispatch silently stops selecting the wide kernel — the failure mode
   that otherwise looks exactly like success.
+  `CabCore` asks for two outputs at once (`firDot2`, `FirConvolver::processPair`):
+  both windows share the loaded taps, and each output keeps its own sums, so the
+  bits are those of two `firDot` calls.
+- **Left and right are computed once while they are the same (`dcdsp_twin.h`).**
+  A guitar is one signal on two channels, so `cab`, `amp`, `rsamp` and
+  `acousticsim` run channel 0 and copy its result. When the channels part, channel
+  0's whole state is copied first, so channel 1 goes on as if it had always been
+  computed. They stay apart from then on, except in `cab`, which joins them again
+  once a full impulse response of equal input went through and the filters are
+  equal. **A core that uses `TwinChannels` must keep all state of a channel in one
+  struct, with every vector at the size `prepare()` gave it, or the copy allocates.**
+  `tests/dsp/same_bits_test.cpp` compares stereo with two mono cores.
 - **A base-rate memoryless shaper gets ADAA1 unless it is a modulator, a
   safety bound inside a feedback loop, or not a shaper at all (W4-D66).**
   `graphiceq`'s output limiter was the one site in the rig with neither
@@ -1540,6 +1571,11 @@ allow-list, the constants — header-only, no JUCE), `AudioEngine::processDspRig
   not only when a capture plays. `-DJUCESHARP_NEURAL_AVX2=OFF` is the escape;
   a runtime-dispatched build (NeuralAudio compiled twice) is the real fix if
   that floor ever matters.
+- **NeuralAudio 0.2.0** (2026-12, from 0.1.3) runs the 63 bundled captures in a
+  little over half the time, with the same sound: the largest difference is
+  -96 dB relative to the signal. Its AudioDsp library asks every consumer for
+  C++20; `CMakeLists.txt` stops that at the library, because our own code does
+  not compile as C++20 (`u8string()` returns another type there).
 
 ## The offline tooling path is not the device callback
 

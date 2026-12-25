@@ -43,6 +43,7 @@
 // InterpolatedDelayLine/SmoothedValue/...). Real definitions — no local stubs.
 #include "dcdsp_primitives.h"
 #include "dcdsp_detail_fir.h"
+#include "dcdsp_twin.h"
 #include "dcdsp_acoustic_irs.h"
 
 // ---------------------------------------------------------------------------
@@ -143,6 +144,7 @@ public:
     bool hasCustomIr() const { return !customIr_.empty(); }
 
     void reset() {
+        twin_.reset();
         for (auto& c : chans_) {
             c.lowcut.reset();
             c.tilt.reset();
@@ -200,7 +202,8 @@ public:
         const float* rev    = slot.rev.data();
         const int    taps   = slot.taps;
 
-        for (int c = 0; c < nc; ++c) {
+        const bool once = twin_.share(chans_, ch, nc, nframes);
+        for (int c = 0; c < (once ? 1 : nc); ++c) {
             float* x = ch[c];
             if (x == nullptr) continue;
             ChannelState& s = chans_[static_cast<std::size_t>(c)];
@@ -242,6 +245,7 @@ public:
                 x[i] = clampOut(out);
             }
         }
+        if (once) TwinChannels::copyOutput(ch, nframes);
 
         mixSmooth_.advanceBlock(nframes);
     }
@@ -366,6 +370,7 @@ private:
     static constexpr float    kMixRampSeconds = 0.010f;
     SmoothedValue             mixSmooth_;
     std::vector<ChannelState> chans_;
+    TwinChannels twin_;
     std::array<std::vector<float>, bodyir::kNumBodies> bodyIr_;  // engine rate
     // One published kernel: reversed taps + the length describing them.
     struct Slot { std::vector<float> rev; int taps = 1; };

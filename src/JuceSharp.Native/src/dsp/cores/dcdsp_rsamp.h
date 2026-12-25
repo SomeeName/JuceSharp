@@ -68,6 +68,7 @@
 #endif
 #include "dcdsp_detail_os.h"
 #include "dcdsp_rsamp_table.h"
+#include "dcdsp_twin.h"
 
 #include <vector>
 #include <cmath>
@@ -290,6 +291,7 @@ public:
                 c.envDb[s] = -120.0;
             }
         }
+        twin_.reset();
     }
 
     void setParams(const RsAmpParams& p) {
@@ -337,7 +339,12 @@ public:
             fade_.advanceBlock(m);
             level_.advanceBlock(m);
             const float g0 = f0 * l0;
-            for (int c = 0; c < nch; ++c) {
+            // Asked for every sub-block: the reset() below can put the channels
+            // back to the same start in the middle of a block.
+            float* const pair[2] = { channels[0] ? channels[0] + off : nullptr,
+                                     nch > 1 && channels[1] ? channels[1] + off : nullptr };
+            const bool once = twin_.share(ch_, pair, nch, m);
+            for (int c = 0; c < (once ? 1 : nch); ++c) {
                 float* x = channels[c];
                 if (!x) continue;
                 runChain(ch_[(size_t) c], x + off, m);
@@ -345,6 +352,7 @@ public:
                     for (int i = 0; i < m; ++i)
                         x[off + i] *= (f0 + step * (float) i) * (l0 + lstep * (float) i);
             }
+            if (once) TwinChannels::copyOutput(pair, m);
             if (swapPending() && !fade_.isRamping() && fade_.current() <= 0.f) {
                 activeModel_ = pendingModel_;
                 table_ = pendingTable_;
@@ -634,6 +642,7 @@ private:
     rsamp::CompBlock cp_[rsamp::kMaxSlots] = {};
     Live live_[rsamp::kMaxSlots];
     std::vector<Channel> ch_;
+    TwinChannels twin_;
 };
 
 } // namespace dcdsp

@@ -1,4 +1,5 @@
-// Test-only VST3 effect: output = input x 0.5. No editor, no parameters.
+// Test-only VST3 effect: output = input x 0.5. No editor, no parameters. It reports 1 ms of latency
+// (48 samples at 48 kHz) but adds none, so a test can see that the host reads the latency again.
 //
 // Built by the native test configuration only (tests/CMakeLists.txt,
 // dc_test_halfgain) into the build folder's test-plugins/, never shipped or
@@ -22,7 +23,7 @@ public:
 
     const juce::String getName() const override { return "DcTestHalfGain"; }
 
-    void prepareToPlay(double, int) override {}
+    void prepareToPlay(double sampleRate, int) override { setLatencySamples(juce::roundToInt(sampleRate / 1000.0)); }
     void releaseResources() override {}
 
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override

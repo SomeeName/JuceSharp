@@ -46,15 +46,15 @@ docs/getting-started/building-native.md says how to rebuild it.
 Components linked into the native library (full notices, copyright lines and
 licence texts: THIRD-PARTY-NOTICES.md):
 
-* JUCE 9 (tag 9.0.3) -- AGPLv3 or the commercial JUCE 9 licence.
+* JUCE 9 (tag 9.0.7) -- AGPLv3 or the commercial JUCE 9 licence.
 * Rubber Band Library (tag v4.0.0) -- GPLv2 or later, or a commercial licence.
 * Steinberg VST 3 SDK 3.8.0 (bundled inside JUCE) -- MIT.
 * Steinberg ASIO SDK 2.3 headers (bundled inside JUCE) -- GPLv3 or the
   proprietary Steinberg ASIO licence.
 * ww2ogg's Vorbis codebooks and header rebuild -- BSD-style.
 * NeuralAudio (MIT) with NAM Core (MIT), RTNeural (BSD-3-Clause), math_approx
-  (BSD-3-Clause), xsimd (BSD-3-Clause), nlohmann/json (MIT) and Eigen
-  (MPL-2.0) -- the neural amp capture module, on by default.
+  (BSD-3-Clause), xsimd (BSD-3-Clause), nlohmann/json (MIT), Eigen
+  (MPL-2.0), AudioDsp (MIT) and pffft (BSD-style) -- the neural amp capture module, on by default.
 * demucs.cpp (MIT) with Eigen (MPL-2.0) -- only when built with
   -DDOTCHARTER_STEMS_DEMUCS_CPP=ON (off by default).
 

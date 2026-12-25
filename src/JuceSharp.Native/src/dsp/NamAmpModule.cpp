@@ -3,20 +3,24 @@
 // in CMakeLists.txt, mirroring the demucs Eigen scoping).
 #include "NamAmpModule.h"
 
+#include "NamCaptureFile.h"
 #include "Retirement.h"
 #include "Scrub.h"
 #include "cores/dcdsp_ampface.h"
 #include "cores/dcdsp_detail_src.h"
 
 #include "NeuralAudio/NeuralModel.h"
+#include "json.hpp"
 
 #include <cstdio>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -69,15 +73,16 @@ namespace
 // decides how often to speak about it.
 //
 // `wasOver` is the caller's per-module latch: emit on the rising edge, and
-// re-arm only once the queue has actually drained back to the cap. The counter
+// re-arm only once the queue has actually drained back to the cap. The message
+// thread and the worker both retire, so it is atomic and set in one step: two
+// of them at once still give one line. The counter
 // moves even when no sink is installed — the native test executables install
 // none, and the property worth asserting there is "the warning FIRED once", not
 // "a string was formatted".
-void reportRetirementOverflowIfAny(int pending, bool overflowed, bool& wasOver)
+void reportRetirementOverflowIfAny(int pending, bool overflowed, std::atomic<bool>& wasOver)
 {
-    if (pending <= dcdsp::RetirementQueue<int>::kSoftCap) wasOver = false;  // excursion over
-    if (! overflowed || wasOver) return;
-    wasOver = true;
+    if (pending <= dcdsp::RetirementQueue<int>::kSoftCap) wasOver.store(false);  // excursion over
+    if (! overflowed || wasOver.exchange(true)) return;
     g_namOverflowWarnings.fetch_add(1, std::memory_order_relaxed);
 
     auto sink = g_namLogSink.load(std::memory_order_relaxed);
@@ -103,7 +108,7 @@ void reportRetirementOverflowIfAny(int pending, bool overflowed, bool& wasOver)
 // NamAmpModule::retire, which needs a loaded capture and a worker thread to
 // reach; the LATCH is the thing worth asserting and it is pure logic, so
 // juce_sharp_nam_lifetime drives it directly. Absent from the shipping binary.
-void namReportRetirementOverflowForTest(int pending, bool overflowed, bool& wasOver)
+void namReportRetirementOverflowForTest(int pending, bool overflowed, std::atomic<bool>& wasOver)
 {
     reportRetirementOverflowIfAny(pending, overflowed, wasOver);
 }
@@ -116,11 +121,8 @@ namespace
 constexpr float kTrimMinDb = -24.0f;
 constexpr float kTrimMaxDb =  24.0f;
 
-// Host frames of silence pre-loaded into the rate-converted output FIFO. The
-// two converters each carry a bounded sub-sample residue, so a block can
-// legitimately yield n-1 or n+1 host frames; without a cushion the FIFO would
-// sit at zero and pad with silence every few blocks, which is a click train.
-// 32 frames is ~0.7 ms at 44.1 kHz and swamps a residue of ~3.
+// The part of the reported latency that doesn't come from the filters of the two
+// converters. See LoadedModel::startFrames for the silence the FIFO starts with.
 constexpr int kSrcPrimeFrames = 32;
 
 // The capture rates the module will convert from. A .nam / .aidax names its own
@@ -136,6 +138,12 @@ constexpr int kMaxModelFrames = 1 << 20;
 // How often the worker wakes to collect retired models while any are parked.
 // It only has to outlast one audio block, so this is generous.
 constexpr int kSweepIntervalMs = 4;
+
+// Switching captures: one fades into the other, because a hard change clicks.
+constexpr float kSwitchFadeSeconds = 0.005f;
+// How long the worker waits for that fade to start, and then to end. Without a
+// running callback (device closed, module bypassed) nobody hears the change.
+constexpr int kSwitchFadeWaitMs = 100;
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 inline float dbToLin(float db) { return db == 0.0f ? 1.0f : std::pow(10.0f, db / 20.0f); }
@@ -169,6 +177,10 @@ struct LoadedModel
     int                         modelCap = 0;
     int                         outCount = 0;
     int                         latency  = 0; // engine-rate frames
+    // Silence in outFifo at the start, as many frames as the converters keep
+    // back. With fewer the FIFO runs dry a few blocks after the load and puts a
+    // gap into the sound, which clicks.
+    int                         startFrames = 0;
 };
 
 class NamAmpModule : public DspModule
@@ -199,8 +211,12 @@ public:
         liveRate_.store(sampleRate_, std::memory_order_relaxed);
         liveBlock_.store(maxBlock_, std::memory_order_relaxed);
         trimPrimed_ = false; // start AT the trims, not ramping to them
+        fadeMix_ = 0.0f;
+        fadeHold_ = 0;
+        fadeStep_ = 1.0f / (float) (kSwitchFadeSeconds * sampleRate_);
         inScratch_.assign((size_t) maxBlock_, 0.0f);
         outScratch_.assign((size_t) maxBlock_, 0.0f);
+        fadeScratch_.assign((size_t) maxBlock_, 0.0f);
         face_.prepare(sampleRate_, maxBlock_, 1);
         // The model's internal buffers AND both rate converters are sized for
         // the engine rate / block size that were current at load time — reload
@@ -251,7 +267,7 @@ public:
         return true;
     }
 
-    // The three status ids below answer getParam and NOT setParam, which is
+    // The status ids below answer getParam and NOT setParam, which is
     // exactly why this override exists: DspChain::hasParam is the automated
     // render's pre-pass, and built on getParam it accepted an event naming
     // "loaded" that applyAutomationEvent then rejected MID-RENDER.
@@ -286,6 +302,10 @@ public:
         //                converters could not be built (a capture claiming a
         //                nonsense rate) or while a device rate change is still
         //                in flight — it is no longer the normal 44.1 kHz case.
+        // "loading"      1 while the latest capture is still being read
+        // "loadFailed"   1 when the latest capture could not be loaded (missing,
+        //                damaged or not a capture). The module passes the sound
+        //                through and "loaded" is 0.
         // "resampling"   1 when the rate converters are in the path (poll-only,
         //                diagnostic: it is what a managed test asserts on)
         // Deliberately a plain atomic<bool> and NOT atomic_load(&active_): on the
@@ -302,6 +322,8 @@ public:
             out = (rateMismatch_.load(std::memory_order_relaxed) || reloading_.load(std::memory_order_relaxed)) ? 1.0f : 0.0f;
             return true;
         }
+        if (!std::strcmp(id, "loading"))      { out = loading_.load(std::memory_order_acquire) ? 1.0f : 0.0f; return true; }
+        if (!std::strcmp(id, "loadFailed"))   { out = loadFailed_.load(std::memory_order_acquire) ? 1.0f : 0.0f; return true; }
         if (!std::strcmp(id, "resampling"))   { out = resampling_.load(std::memory_order_relaxed) ? 1.0f : 0.0f; return true; }
         // "retiredPending" — captures parked for the worker to reclaim. The
         // retirement queue is deliberately UNBOUNDED (its only sweeper is the
@@ -326,22 +348,10 @@ public:
         }
         if (path.empty())
         {
-            std::shared_ptr<LoadedModel> old;
-            {
-                std::lock_guard<std::mutex> lk(workMutex_);
-                ++pendingGen_;
-                workRequested_ = false;
-                std::shared_ptr<LoadedModel> none;
-                old = std::atomic_exchange(&active_, none);
-                loaded_.store(false, std::memory_order_release);
-                resampling_.store(false, std::memory_order_relaxed);
-                rateMismatch_.store(false, std::memory_order_relaxed);
-                reloading_.store(false, std::memory_order_relaxed);
-                latency_.store(0, std::memory_order_relaxed);
-            }
-            // Park it for the worker. Clearing a model used to block the
-            // MESSAGE thread here for up to 500 ms.
-            retire(std::move(old));
+            std::unique_lock<std::mutex> lk(workMutex_);
+            ++pendingGen_;
+            workRequested_ = false;
+            unload(std::move(lk), /*failed*/ false);
         }
         else
         {
@@ -366,7 +376,16 @@ public:
         // alloc / lock / throw. Bypass (dry passthrough) when no model is
         // loaded, the snapshot was built for a different engine configuration
         // (a reload is already in flight), or the block is oversized.
-        auto snap = std::atomic_load_explicit(&active_, std::memory_order_acquire);
+        // switch_ is read BEFORE the snapshot: the worker swaps first and
+        // clears it second, so "none" means that active_ is up to date.
+        const SwitchStep step = switch_.load(std::memory_order_acquire);
+        auto next = step == SwitchStep::none
+                        ? nullptr
+                        : std::atomic_load_explicit(&next_, std::memory_order_acquire);
+        // Faded over already: only the new one plays, the swap is still to come.
+        const bool fadedOver = next != nullptr && step == SwitchStep::done;
+        auto snap = fadedOver ? std::move(next)
+                              : std::atomic_load_explicit(&active_, std::memory_order_acquire);
         if (snap == nullptr || rateMismatch_.load(std::memory_order_relaxed)) return;
         if (numChannels <= 0 || numFrames <= 0 || numFrames > maxBlock_) return;
         if (snap->hostRate  != liveRate_.load(std::memory_order_relaxed)
@@ -382,10 +401,10 @@ public:
         // walks its SmoothedValue per sample. One constant per block was a
         // zipper on every slider tick of the two knobs a player touches most.
         const float inTarget  = dbToLin(inputDb_.load(std::memory_order_relaxed));
-        const float outTarget = dbToLin(outputDb_.load(std::memory_order_relaxed) + snap->outputAdjustDb);
+        const float outputDb  = outputDb_.load(std::memory_order_relaxed);
+        const float outTarget = dbToLin(outputDb + snap->outputAdjustDb);
         if (! trimPrimed_) { lastInG_ = inTarget; lastOutG_ = outTarget; trimPrimed_ = true; }
         const float inInc  = (inTarget  - lastInG_)  / (float) numFrames;
-        const float outInc = (outTarget - lastOutG_) / (float) numFrames;
 
         float inG = lastInG_;
         for (int i = 0; i < numFrames; ++i)
@@ -396,14 +415,7 @@ public:
         }
         lastInG_ = inTarget;
 
-        if (!snap->resample)
-        {
-            snap->model->Process(inScratch_.data(), outScratch_.data(), (size_t) numFrames);
-        }
-        else
-        {
-            runResampled(*snap, numFrames);
-        }
+        runCapture(*snap, outScratch_.data(), numFrames);
 
 #if DCA_NAM_TEST_HOOKS
         // Stands in for "a bad .nam / an RTNeural LSTM excursion emitted a
@@ -433,12 +445,8 @@ public:
 
         // Post half of the face runs at the ENGINE rate, so its response is
         // identical whether or not the converters are in the path.
-        if (outTarget != 1.0f || lastOutG_ != outTarget)
-        {
-            float outG = lastOutG_;
-            for (int i = 0; i < numFrames; ++i) { outG += outInc; outScratch_[(size_t) i] *= outG; }
-        }
-        lastOutG_ = outTarget;
+        applyOutputGain(outScratch_.data(), lastOutG_, outTarget, numFrames);
+        if (next != nullptr && next != snap) fadeOver(*next, step, outputDb, numFrames);
         face_.processPost(outScratch_.data(), numFrames);
 
         for (int c = 0; c < numChannels; ++c)
@@ -461,12 +469,75 @@ public:
     const char* typeId() const override { return "namamp"; }
 
 private:
+    /// The way from one capture to the next. The worker offers, the callback
+    /// fades and says when it is done, the worker swaps. Clearing the path can
+    /// set it back to none at any time. Only a compare-exchange moves it from
+    /// offered or fading, so nobody brings a switch back that was cancelled.
+    enum class SwitchStep { none, offered, fading, done };
+
+    // ---- Audio thread: the fade from one capture to the next ----------------
+
+    static void applyOutputGain(float* x, float& last, float target, int n)
+    {
+        if (target != 1.0f || last != target)
+        {
+            const float inc = (target - last) / (float) n;
+            float g = last;
+            for (int i = 0; i < n; ++i) { g += inc; x[i] *= g; }
+        }
+        last = target;
+    }
+
+    /// Runs `next` on the same input and fades outScratch_ over to it. The old
+    /// capture plays on at full level for the first `startFrames`, because the
+    /// converters of the new one give silence that long. Both captures run for
+    /// these few milliseconds, never longer.
+    void fadeOver(LoadedModel& next, SwitchStep step, float outputDb, int n)
+    {
+        if (next.hostRate != liveRate_.load(std::memory_order_relaxed)
+            || next.hostBlock != liveBlock_.load(std::memory_order_relaxed)) return;
+        const float target = dbToLin(outputDb + next.outputAdjustDb);
+        if (step == SwitchStep::offered)
+        {
+            if (! switch_.compare_exchange_strong(step, SwitchStep::fading, std::memory_order_acq_rel))
+                return; // taken back
+            fadeMix_ = 0.0f;
+            fadeHold_ = next.startFrames;
+            lastFadeG_ = target;
+        }
+
+        float* in = fadeScratch_.data();
+        runCapture(next, in, n);
+        dcdsp::scrubNonFinite(&in, 1, n);
+        applyOutputGain(in, lastFadeG_, target, n);
+
+        for (int i = 0; i < n; ++i)
+        {
+            if (fadeHold_ > 0) { --fadeHold_; continue; }
+            fadeMix_ = std::min(1.0f, fadeMix_ + fadeStep_);
+            float& out = outScratch_[(size_t) i];
+            out = fadeMix_ >= 1.0f ? in[i] : out + fadeMix_ * (in[i] - out);
+        }
+        if (fadeMix_ < 1.0f) return;
+
+        lastOutG_ = lastFadeG_;
+        step = SwitchStep::fading;
+        switch_.compare_exchange_strong(step, SwitchStep::done, std::memory_order_acq_rel);
+    }
+
     // ---- Audio thread: rate-converted capture path --------------------------
 
-    /// inScratch_[0..n) at the engine rate -> outScratch_[0..n) at the engine
-    /// rate, with the capture running at its own native rate in between.
+    /// inScratch_[0..n) through a capture into `out`.
+    void runCapture(LoadedModel& lm, float* out, int n)
+    {
+        if (lm.resample) runResampled(lm, out, n);
+        else             lm.model->Process(inScratch_.data(), out, (size_t) n);
+    }
+
+    /// inScratch_[0..n) at the engine rate -> out[0..n) at the engine rate,
+    /// with the capture running at its own native rate in between.
     /// Alloc-free: every buffer was sized on the worker thread at load.
-    void runResampled(LoadedModel& lm, int n)
+    void runResampled(LoadedModel& lm, float* out, int n)
     {
         lm.toModel.push(inScratch_.data(), n);
         int k = lm.toModel.available();
@@ -489,7 +560,7 @@ private:
 
         if (lm.outCount >= n)
         {
-            std::memcpy(outScratch_.data(), lm.outFifo.data(), sizeof(float) * (size_t) n);
+            std::memcpy(out, lm.outFifo.data(), sizeof(float) * (size_t) n);
             const int rest = lm.outCount - n;
             if (rest > 0)
                 std::memmove(lm.outFifo.data(), lm.outFifo.data() + n, sizeof(float) * (size_t) rest);
@@ -497,11 +568,10 @@ private:
         }
         else
         {
-            // Only reachable while the pipeline primes (or after an xrun long
-            // enough to drain the cushion). Emit what exists and pad.
+            // Not reached with a correct startFrames. Emit what exists and pad.
             const int have = lm.outCount;
-            if (have > 0) std::memcpy(outScratch_.data(), lm.outFifo.data(), sizeof(float) * (size_t) have);
-            std::memset(outScratch_.data() + have, 0, sizeof(float) * (size_t) (n - have));
+            if (have > 0) std::memcpy(out, lm.outFifo.data(), sizeof(float) * (size_t) have);
+            std::memset(out + have, 0, sizeof(float) * (size_t) (n - have));
             lm.outCount = 0;
         }
     }
@@ -517,9 +587,77 @@ private:
             pendingRate_  = sampleRate_;
             ++pendingGen_;
             workRequested_ = true;
+            loadFailed_.store(false, std::memory_order_relaxed);
+            loading_.store(true, std::memory_order_release);
             ensureWorkerLocked();
         }
         workCv_.notify_all();
+    }
+
+    /// Any thread but the callback. Takes the current capture out, so the module
+    /// passes the sound through. Call it with workMutex_ held through `lk`, in
+    /// the same transaction as the check or change of pendingGen_. The capture
+    /// is parked for the worker and never freed here: the callback may still be
+    /// in a block with it, and this can be the message thread.
+    void unload(std::unique_lock<std::mutex> lk, bool failed)
+    {
+        std::shared_ptr<LoadedModel> none;
+        endSwitch();
+        auto old = std::atomic_exchange(&active_, none);
+        loaded_.store(false, std::memory_order_release);
+        resampling_.store(false, std::memory_order_relaxed);
+        rateMismatch_.store(false, std::memory_order_relaxed);
+        reloading_.store(false, std::memory_order_relaxed);
+        latency_.store(0, std::memory_order_relaxed);
+        loadFailed_.store(failed, std::memory_order_relaxed);
+        loading_.store(false, std::memory_order_release);
+        lk.unlock();
+        retire(std::move(old));
+    }
+
+    /// Call with workMutex_ held. The worker still owns the capture in next_, so
+    /// nothing is freed here.
+    void endSwitch()
+    {
+        switch_.store(SwitchStep::none, std::memory_order_release);
+        std::atomic_store(&next_, std::shared_ptr<LoadedModel>());
+    }
+
+    /// Worker thread, workMutex_ held through `lk` (released while waiting).
+    /// Hands `next` to the callback and waits until it has faded over to it.
+    /// Returns true if `next` is to be published now: it plays already, or no
+    /// callback runs. Returns false if it is not wanted any more. A newer
+    /// request only stops a fade that hasn't begun, because the way back would
+    /// be one more change of sound.
+    bool fadeOverTo(const std::shared_ptr<LoadedModel>& next, std::unique_lock<std::mutex>& lk, uint64_t gen)
+    {
+        // Nothing to fade while the module is dry: no capture, one it can't
+        // run, or one that was built for another engine rate.
+        if (! loaded_.load(std::memory_order_relaxed) || rateMismatch_.load(std::memory_order_relaxed)
+            || reloading_.load(std::memory_order_relaxed))
+            return true;
+
+        using Clock = std::chrono::steady_clock;
+        const auto limit = std::chrono::milliseconds(kSwitchFadeWaitMs);
+        std::atomic_store(&next_, next);
+        switch_.store(SwitchStep::offered, std::memory_order_release);
+
+        for (auto until = Clock::now() + limit; gen == pendingGen_ && ! shutdown_ && Clock::now() < until
+             && switch_.load(std::memory_order_acquire) == SwitchStep::offered;)
+            workCv_.wait_for(lk, std::chrono::milliseconds(1));
+
+        auto step = SwitchStep::offered;
+        if (switch_.compare_exchange_strong(step, SwitchStep::none, std::memory_order_acq_rel))
+            return gen == pendingGen_ && ! shutdown_;   // the callback never took it
+
+        for (auto until = Clock::now() + limit; ! shutdown_ && Clock::now() < until
+             && ! reloading_.load(std::memory_order_relaxed)
+             && switch_.load(std::memory_order_acquire) == SwitchStep::fading;)
+            workCv_.wait_for(lk, std::chrono::milliseconds(1));
+
+        // "none" here means that the path was cleared during the fade.
+        return switch_.load(std::memory_order_acquire) != SwitchStep::none
+               && ! shutdown_ && ! reloading_.load(std::memory_order_relaxed);
     }
 
     void workerLoop()
@@ -570,8 +708,12 @@ private:
                 // for (44.1 / 88.2 / 176.4 kHz) unserved while adding a second,
                 // format-dependent code path.
                 loader.SetDefaultMaxAudioBufferSize(maxModelFrames(block, host, 48000.0));
-                NeuralAudio::NeuralModel* m =
-                    loader.CreateFromFile(std::filesystem::u8path(path), /*doPrewarm*/ true);
+                const auto file = std::filesystem::u8path(path);
+                nlohmann::json json;
+                std::ifstream(file, std::ios::binary) >> json;   // throws on a file that isn't JSON
+                NeuralAudio::NeuralModel* m = namfile::isSafeToLoad(json, file.extension())
+                    ? loader.CreateFromJson(json, file.extension(), /*doPrewarm*/ true)
+                    : nullptr;
                 if (m != nullptr)
                 {
                     holder->model.reset(m);
@@ -629,21 +771,39 @@ private:
 #endif
                 std::shared_ptr<LoadedModel> old;
                 {
-                    // The request can change during rate adaptation/preparation.
-                    // Check and publish in the same transaction as clear/requestLoad.
-                    std::lock_guard<std::mutex> lk(workMutex_);
-                    if (gen != pendingGen_ || shutdown_) continue;
+                    // The request can change during rate adaptation/preparation
+                    // and during the fade. Check and publish in the same
+                    // transaction as clear/requestLoad.
+                    std::unique_lock<std::mutex> lk(workMutex_);
+                    // The callback may still hold a capture that was offered, so
+                    // that one is parked like a played one.
+                    if (gen != pendingGen_ || shutdown_ || (ok && ! fadeOverTo(holder, lk, gen)))
+                    {
+                        endSwitch();
+                        lk.unlock();
+                        retired_.retire(std::move(holder));
+                        continue;
+                    }
                     rateMismatch_.store(!ok, std::memory_order_relaxed);
                     resampling_.store(ok && holder->resample, std::memory_order_relaxed);
                     latency_.store(ok ? holder->latency : 0, std::memory_order_relaxed);
                     old = std::atomic_exchange(&active_, std::shared_ptr<LoadedModel>(holder));
                     loaded_.store(true, std::memory_order_release);
                     reloading_.store(false, std::memory_order_relaxed); // the new snapshot matches the live rate/block
+                    // A newer request that came during the fade is still to be loaded.
+                    if (gen == pendingGen_) loading_.store(false, std::memory_order_release);
+                    endSwitch(); // after the swap, see process()
                 }
                 retired_.retire(std::move(old));   // swept below, on this thread
             }
-            // On failure the previous model (if any) stays active; the
-            // managed side detects it by comparing modelPath vs "loaded".
+            else
+            {
+                // The file is missing, damaged or not a capture. The old one
+                // must not play on under the new name.
+                std::unique_lock<std::mutex> lk(workMutex_);
+                if (gen != pendingGen_ || shutdown_) continue;
+                unload(std::move(lk), /*failed*/ true);
+            }
             retired_.sweep();
         }
     }
@@ -669,9 +829,11 @@ private:
         lm.toModel.prepare(lm.hostRate, model, lm.hostBlock);
         lm.toHost.prepare(model, lm.hostRate, lm.modelCap);
         lm.modelScratch.assign((size_t) lm.modelCap, 0.0f);
-        // Room for the priming cushion plus a couple of blocks of jitter.
-        lm.outFifo.assign((size_t) (kSrcPrimeFrames + 4 * lm.hostBlock + 64), 0.0f);
-        lm.outCount = kSrcPrimeFrames;   // the cushion IS the reported latency
+        lm.startFrames = (int) std::floor((double) lm.toModel.heldBack()
+                                          + (double) lm.toHost.heldBack() * lm.hostRate / model);
+        // Room for the start plus a couple of blocks of jitter.
+        lm.outFifo.assign((size_t) (lm.startFrames + 4 * lm.hostBlock + 64), 0.0f);
+        lm.outCount = lm.startFrames;
         lm.resample = true;
         lm.latency  = kSrcPrimeFrames
                       + lm.toModel.latencyInSamples()
@@ -750,6 +912,14 @@ private:
     float lastInG_  = 1.0f;
     float lastOutG_ = 1.0f;
     bool  trimPrimed_ = false;
+    // Audio-thread-only: the fade from active_ to next_.
+    std::vector<float> fadeScratch_;    // sized in prepare()
+    float fadeMix_   = 0.0f;     // 0 = only the old capture, 1 = only the new one
+    float fadeStep_  = 1.0f;
+    int   fadeHold_  = 0;        // samples until the new capture gives sound
+    float lastFadeG_ = 1.0f;     // lastOutG_ of the new capture
+    std::shared_ptr<LoadedModel> next_;                  // atomic_* access only
+    std::atomic<SwitchStep>      switch_{ SwitchStep::none };
     // Mirrors "is active_ non-null", so the UI's `loaded` poll never has to
     // touch the shared_ptr atomics (see getParam).
     std::atomic<bool>            loaded_{ false };
@@ -758,6 +928,8 @@ private:
     // worker publishes its replacement (or the model is cleared): the window
     // in which process() passes dry. Reported through "rateMismatch".
     std::atomic<bool>            reloading_{ false };
+    std::atomic<bool>            loading_{ false };
+    std::atomic<bool>            loadFailed_{ false };
     std::atomic<bool>            resampling_{ false };
     std::atomic<int>             latency_{ 0 };
     int                          maxBlock_ = 512;
@@ -776,10 +948,10 @@ private:
 
     // Retired models awaiting a thread that may free them (never the callback).
     dcdsp::RetirementQueue<LoadedModel> retired_;
-    /// Worker/message thread only: are we INSIDE an excursion past the queue's
+    /// Worker and message thread: are we INSIDE an excursion past the queue's
     /// soft cap? See reportRetirementOverflowIfAny — the queue re-raises its
     /// flag per retire, so the once-per-excursion promise is kept here.
-    bool                                retirementOverflowReported_ = false;
+    std::atomic<bool>                   retirementOverflowReported_{ false };
 
     // Worker
     std::mutex              workMutex_;

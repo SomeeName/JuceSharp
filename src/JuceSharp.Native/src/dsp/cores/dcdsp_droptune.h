@@ -179,6 +179,8 @@
 // US5,567,901 (the Whammy lineage). WSOLA was never patented.
 #pragma once
 
+#include "dcdsp_selfcorr.h"
+
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -342,6 +344,8 @@ public:
         aProbeMax_ = absMaxLag_ / decim_;
         aProbeMin_ = std::max(1, minLag_ / decim_);
         probeScore_.assign((size_t) (aProbeMax_ + 1), 0.0f);
+        // Every lag plus the window it is correlated over.
+        probeWin_.assign((size_t) (aProbeMax_ + std::max(aCorr_, 0) + detail::kSelfCorrPad), 0.0f);
         probeInterval_ = (int) (sr_ * 0.032f);
 
         // Onset: the HF envelope, not a broadband one. Re-picking a ringing string
@@ -710,6 +714,7 @@ private:
             decCount_ = 0;
             ana_[(size_t) (aw_ & aMask_)] = y;
             ++aw_;
+            anaZeros_ = (y == 0.0f) ? std::min(anaZeros_ + 1, 1 << 28) : 0;
             if (aFill_ < (1 << 28)) ++aFill_;   // saturating: how much history is real
         }
     }
@@ -738,25 +743,25 @@ private:
         if (aProbeMax_ <= aProbeMin_) return;
         if (aFill_ < aProbeMax_ + aCorr_ + 2) return;   // not enough history yet
 
+        // Silence all the way back: every correlation is exactly 0, which the
+        // check below turns into "keep what we last knew".
+        if (anaZeros_ >= aProbeMax_ + aCorr_) return;
+
+        // The ring as one run, newest sample first.
         const long long base = (long long) aw_ - 1;
+        const int reach = aProbeMax_ + aCorr_;
+        for (int j = 0; j < reach; ++j) probeWin_[(size_t) j] = anaAt(base - j);
 
         // Coarse: every 2nd analysis lag (0.17 ms — far finer than the period we are
         // resolving), correlated on every 4th sample of the 33 ms window.
-        auto nccAt = [&](int lag, int stride) -> float {
-            float dot = 0.f, ea = 0.f, eb = 0.f;
-            for (int j = 0; j < aCorr_; j += stride) {
-                const float a = anaAt(base - j);
-                const float b = anaAt(base - lag - j);
-                dot += a * b; ea += a * a; eb += b * b;
-            }
-            return dot / (std::sqrt(ea * eb) + 1e-9f);
-        };
-
         float bestN = -1e30f;
-        for (int lag = aProbeMin_; lag <= aProbeMax_; lag += 2) {
-            const float s = nccAt(lag, 4);
-            probeScore_[(size_t) lag] = s;
-            if (s > bestN) bestN = s;
+        for (int lag = aProbeMin_; lag <= aProbeMax_; lag += 8) {
+            float four[4];
+            detail::selfCorr4(probeWin_.data(), lag, 2, aCorr_, 4, four);
+            for (int k = 0; k < 4 && lag + 2 * k <= aProbeMax_; ++k) {
+                probeScore_[(size_t) (lag + 2 * k)] = four[k];
+                if (four[k] > bestN) bestN = four[k];
+            }
         }
 
         // Nothing periodic here (silence, noise, a palm-muted thud). Keep whatever we
@@ -774,9 +779,12 @@ private:
         // Refine at full analysis resolution around the winner.
         float refN = -1e30f;
         int refined = chosen;
-        for (int lag = std::max(aProbeMin_, chosen - 2); lag <= std::min(aProbeMax_, chosen + 2); ++lag) {
-            const float s = nccAt(lag, 1);
-            if (s > refN) { refN = s; refined = lag; }
+        const int last = std::min(aProbeMax_, chosen + 2);
+        for (int lag = std::max(aProbeMin_, chosen - 2); lag <= last; lag += 4) {
+            float four[4];
+            detail::selfCorr4(probeWin_.data(), lag, 1, aCorr_, 1, four);
+            for (int k = 0; k < 4 && lag + k <= last; ++k)
+                if (four[k] > refN) { refN = four[k]; refined = lag + k; }
         }
         periodLag_ = refined * decim_;
     }
@@ -978,6 +986,8 @@ private:
     static constexpr float kMinPeriodNcc = 0.55f;  // below this the material is not periodic
     static constexpr float kPeriodSlack  = 0.03f;  // "as good as the best" band
     std::vector<float> probeScore_;
+    std::vector<float> probeWin_;   // the analysis ring, newest first (updatePeriod)
+    int   anaZeros_ = 0;            // exact zeros in a row at the ring's end
     int   aProbeMin_ = 0, aProbeMax_ = 0;
     int   probeInterval_ = 0, probeTick_ = 0;
     int   periodLag_ = 0;       // full-rate samples; 0 = not measured yet

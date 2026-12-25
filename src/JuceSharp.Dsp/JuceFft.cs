@@ -1,3 +1,7 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+
 namespace JuceSharp.Dsp;
 
 /// <summary>
@@ -49,6 +53,8 @@ public sealed class JuceFft
 
     private readonly int       _log2;
     private readonly int[]     _bitRev;
+    // The twiddles of each stage one after the other, so that a stage reads them in order. The
+    // stage that joins blocks of `half` starts at half - 1.
     private readonly float[]   _cos;
     private readonly float[]   _sin;
     private readonly Bluestein _bluestein = null!;
@@ -93,13 +99,17 @@ public sealed class JuceFft
         _bitRev = new int[size];
         for (int i = 0; i < size; i++) _bitRev[i] = ReverseBits(i, _log2);
 
-        _cos = new float[size / 2];
-        _sin = new float[size / 2];
-        for (int i = 0; i < size / 2; i++)
+        _cos = new float[size - 1];
+        _sin = new float[size - 1];
+        for (int half = size / 2, step = 1; half >= 1; half /= 2, step *= 2)
         {
-            var a = -2.0 * Math.PI * i / size;
-            _cos[i] = (float)Math.Cos(a);
-            _sin[i] = (float)Math.Sin(a);
+            for (int j = 0; j < half; j++)
+            {
+                // From the index in the whole circle, so that every stage has the same bits.
+                var a = -2.0 * Math.PI * (j * step) / size;
+                _cos[half - 1 + j] = (float)Math.Cos(a);
+                _sin[half - 1 + j] = (float)Math.Sin(a);
+            }
         }
     }
 
@@ -131,23 +141,56 @@ public sealed class JuceFft
         for (int stage = 1; stage <= _log2; stage++)
         {
             int half = 1 << (stage - 1);
-            int full = half << 1;
-            int step = Size / full;
-            for (int k = 0; k < Size; k += full)
+            if (half < Vector256<float>.Count) NarrowStage(re, im, half);
+            else WideStage(re, im, half);
+        }
+    }
+
+    private void NarrowStage(Span<float> re, Span<float> im, int half)
+    {
+        var cos = _cos.AsSpan(half - 1, half);
+        var sin = _sin.AsSpan(half - 1, half);
+        for (int k = 0; k < Size; k += 2 * half)
+        {
+            for (int j = 0; j < half; j++)
             {
-                for (int j = 0; j < half; j++)
-                {
-                    var c = _cos[j * step];
-                    var s = _sin[j * step];
-                    int a = k + j;
-                    int b = a + half;
-                    var tre = re[b] * c - im[b] * s;
-                    var tim = re[b] * s + im[b] * c;
-                    re[b]   = re[a] - tre;
-                    im[b]   = im[a] - tim;
-                    re[a]   = re[a] + tre;
-                    im[a]   = im[a] + tim;
-                }
+                var c = cos[j];
+                var s = sin[j];
+                int a = k + j;
+                int b = a + half;
+                var tre = re[b] * c - im[b] * s;
+                var tim = re[b] * s + im[b] * c;
+                re[b]   = re[a] - tre;
+                im[b]   = im[a] - tim;
+                re[a]   = re[a] + tre;
+                im[a]   = im[a] + tim;
+            }
+        }
+    }
+
+    // The same butterflies, 8 at once. Those of a stage don't touch each other's values, so the
+    // bits stay the same. A fused multiply-add would change them. AggressiveOptimization: without
+    // it the first calls run unoptimized, and vector code is then slower than the simple loop.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private void WideStage(Span<float> re, Span<float> im, int half)
+    {
+        var cos = MemoryMarshal.Cast<float, Vector256<float>>(_cos.AsSpan(half - 1, half));
+        var sin = MemoryMarshal.Cast<float, Vector256<float>>(_sin.AsSpan(half - 1, half))[..cos.Length];
+        for (int k = 0; k < Size; k += 2 * half)
+        {
+            // half is a power of two of at least 8, so nothing is left over.
+            var aRe = MemoryMarshal.Cast<float, Vector256<float>>(re.Slice(k, half))[..cos.Length];
+            var aIm = MemoryMarshal.Cast<float, Vector256<float>>(im.Slice(k, half))[..cos.Length];
+            var bRe = MemoryMarshal.Cast<float, Vector256<float>>(re.Slice(k + half, half))[..cos.Length];
+            var bIm = MemoryMarshal.Cast<float, Vector256<float>>(im.Slice(k + half, half))[..cos.Length];
+            for (int j = 0; j < cos.Length; j++)
+            {
+                var tre = bRe[j] * cos[j] - bIm[j] * sin[j];
+                var tim = bRe[j] * sin[j] + bIm[j] * cos[j];
+                bRe[j] = aRe[j] - tre;
+                bIm[j] = aIm[j] - tim;
+                aRe[j] += tre;
+                aIm[j] += tim;
             }
         }
     }

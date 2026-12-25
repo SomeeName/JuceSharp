@@ -52,6 +52,22 @@ inline float sanitize(float x) {
 // oversampled rates).
 class OversamplerNx {
 public:
+    OversamplerNx() = default;
+    OversamplerNx(const OversamplerNx&) = default;
+    /// Copies the filters, not the samples between upsample and downsample: the
+    /// next upsample writes those before anything reads them. Assigning keeps
+    /// the buffer that is there, so nothing is allocated.
+    OversamplerNx& operator=(const OversamplerNx& other) {
+        if (this == &other) return *this;
+        std::copy(other.up_, other.up_ + kSections, up_);
+        std::copy(other.dn_, other.dn_ + kSections, dn_);
+        factor_    = other.factor_;
+        maxFrames_ = other.maxFrames_;
+        gdBase_    = other.gdBase_;
+        if (buf_.size() != other.buf_.size()) buf_ = other.buf_;
+        return *this;
+    }
+
     void prepare(double sampleRate, int maxFrames, int factor) {
         (void)sampleRate; // normalized design depends only on the factor
         factor_    = std::max(1, factor);
