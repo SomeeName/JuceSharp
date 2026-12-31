@@ -96,9 +96,9 @@ These are independent: tempo doesn't change pitch and vice versa.
 `engine.SetStretchQuality(faster: true)` swaps the whole engine from Rubber
 Band's R3 (Finer) engine to R2 (Faster) — worth doing when five or more
 stretchers have to fit in the audio thread's budget. It only affects sources
-opened **after** the call.
+opened **after** the call, and never the stem group, which always uses R3.
 
-For a stem mix, join the sources to the shared stem group instead of giving
+For a stem mix, join the sources, and the song itself, to the shared stem group instead of giving
 each its own stretcher:
 
 ```csharp
@@ -107,7 +107,12 @@ engine.StemGroupTempo           = 0.85f;
 engine.StemGroupPitchSemitones  = 0f;
 ```
 
-Grouped sources bypass their own stretcher and are summed into one bus driven
+Stems that are opened while the song already plays join it with
+`engine.JoinStems(song, stems, play: true, muteSong: true)`. A seek would throw away
+what a slowed song has been read ahead. Call `engine.BufferStems(song, stems, timeout)` right
+before it. It waits for stems that are streamed from disk.
+
+Grouped sources have no stretcher of their own and are summed into one bus driven
 by a single one — which is what avoids the comb-filter-style cancellation you
 get when independent per-stem stretchers drift out of window alignment.
 Per-source `TempoRatio` / `PitchSemitones` are no-ops while grouped.

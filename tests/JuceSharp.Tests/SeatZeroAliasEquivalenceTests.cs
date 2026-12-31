@@ -1,4 +1,6 @@
 using System;
+using System.Diagnostics;
+using System.Threading;
 using JuceSharp;
 using JuceSharp.Interop;
 using Xunit;
@@ -201,19 +203,30 @@ public sealed class SeatZeroAliasEquivalenceTests : IDisposable
         using var engine = NullDevice.CreateEngine(inputChannels: 2);
         var h = engine.NativeHandle;
 
-        var sa = NativeMethods.EngineGetInputCaptureSync(h, out var samplesA, out var ticksA);
-        var sb = NativeMethods.EngineGetInputCaptureSyncForPlayer(h, 0, out var samplesB, out var ticksB);
-
-        Assert.Equal(sa, sb);
-        // The counters run, so the two calls are not required to return the same
-        // sample index — only the same ANSWER about whether there is one, and
-        // ordered the way the calls were made.
-        if (sa == NativeMethods.DcaStatus.Ok)
+        // The counters run, so the two calls needn't return the same sample index, only
+        // the same answer about whether there is one, in the order of the calls. The first
+        // block can land between them. So the alias is asked again after the twin, and the
+        // round only counts when it still answers the same. Ends with a round after that block.
+        var deadline = Stopwatch.StartNew();
+        while (true)
         {
-            Assert.True(samplesB >= samplesA,
-                $"the seat-0 alias reported {samplesA} captured samples and the twin, called "
-                + $"immediately after, reported {samplesB} — they are not reading the same ring");
-            Assert.True(ticksB >= ticksA);
+            var sa = NativeMethods.EngineGetInputCaptureSync(h, out var samplesA, out var ticksA);
+            var sb = NativeMethods.EngineGetInputCaptureSyncForPlayer(h, 0, out var samplesB, out var ticksB);
+            var again = NativeMethods.EngineGetInputCaptureSync(h, out var samplesAfter, out var ticksAfter);
+            if (sa == again)
+            {
+                Assert.Equal(sa, sb);
+                if (sa == NativeMethods.DcaStatus.Ok)
+                {
+                    Assert.True(samplesB >= samplesA && samplesB <= samplesAfter,
+                        $"the seat-0 alias reported {samplesA} and then {samplesAfter} captured samples, and the twin "
+                        + $"called between them {samplesB} — they are not reading the same ring");
+                    Assert.InRange(ticksB, ticksA, ticksAfter);
+                    return;
+                }
+            }
+            Assert.True(deadline.Elapsed < TimeSpan.FromSeconds(30), "no block was ever captured");
+            Thread.Sleep(1);
         }
     }
 

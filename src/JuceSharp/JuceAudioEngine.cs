@@ -567,13 +567,7 @@ public sealed partial class JuceAudioEngine : IDisposable
     /// ticks.
     /// </summary>
     /// <param name="gain">Linear gain; 1.0 is unity, 0 is silent.</param>
-    public void SetMonitorGain(float gain)
-    {
-        var h = TryAcquire();
-        if (h == nint.Zero) return;
-        try { WarnIfFailed(NativeMethods.EngineSetMonitorGain(h, gain), "engine_set_monitor_gain"); }
-        finally { Release(); }
-    }
+    public void SetMonitorGain(float gain) => SetGain(NativeMethods.EngineSetMonitorGain, gain, "engine_set_monitor_gain");
 
     private float _stemGroupTempo = 1.0f;
     private float _stemGroupPitchSemitones;
@@ -638,11 +632,23 @@ public sealed partial class JuceAudioEngine : IDisposable
     /// user-facing gain. A no-op on a disposed engine.
     /// </summary>
     /// <param name="gain">Linear gain; 1.0 is unity.</param>
-    public void SetInputGain(float gain)
+    public void SetInputGain(float gain) => SetGain(NativeMethods.EngineSetInputGain, gain, "engine_set_input_gain");
+
+    /// <summary>
+    /// Set the level of the live guitar after the rig
+    /// (<c>dca_engine_set_guitar_gain</c>, ABI v56). Unlike <see cref="SetInputGain" />
+    /// it doesn't change how hard the rig is driven. While a chart sound plays through
+    /// the same rig, it is applied before the rig, so the chart sound keeps its own
+    /// level. Ramped across the block. A no-op on a disposed engine.
+    /// </summary>
+    /// <param name="gain">Linear gain, 0 to 4; 1.0 is unity.</param>
+    public void SetGuitarGain(float gain) => SetGain(NativeMethods.EngineSetGuitarGain, gain, "engine_set_guitar_gain");
+
+    private void SetGain(Func<nint, float, NativeMethods.DcaStatus> set, float gain, string what)
     {
         var h = TryAcquire();
         if (h == nint.Zero) return;
-        try { WarnIfFailed(NativeMethods.EngineSetInputGain(h, gain), "engine_set_input_gain"); }
+        try { WarnIfFailed(set(h, gain), what); }
         finally { Release(); }
     }
 
@@ -753,13 +759,7 @@ public sealed partial class JuceAudioEngine : IDisposable
     /// the mix and ramped across the block. A no-op on a disposed engine.
     /// </summary>
     /// <param name="gain">Linear gain; 1.0 is unity.</param>
-    public void SetMasterGain(float gain)
-    {
-        var h = TryAcquire();
-        if (h == nint.Zero) return;
-        try { WarnIfFailed(NativeMethods.EngineSetMasterVolume(h, gain), "engine_set_master_volume"); }
-        finally { Release(); }
-    }
+    public void SetMasterGain(float gain) => SetGain(NativeMethods.EngineSetMasterVolume, gain, "engine_set_master_volume");
 
     // ---- Master-bus ceiling (ABI v34) -------------------------------------
 
@@ -1892,7 +1892,7 @@ public sealed partial class JuceAudioEngine : IDisposable
     /// <summary>Switches the global Rubber Band stretcher engine to the
     /// lighter R2 (Faster) algorithm when <paramref name="faster"/> is true,
     /// or back to the default R3 (Finer) algorithm. Applies to sources
-    /// constructed/prepared after the call.</summary>
+    /// constructed/prepared after the call. The stem group always uses R3.</summary>
     public void SetStretchQuality(bool faster)
     {
         var h = TryAcquire();
@@ -1967,21 +1967,36 @@ public sealed partial class JuceAudioEngine : IDisposable
     /// <exception cref="JuceAudioException">The load or the index was refused.</exception>
     public JuceAudioPlugin LoadPlugin(string path, int componentIndex)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentOutOfRangeException.ThrowIfNegative(componentIndex);
+        return LoadPlugin(path, componentIndex, null);
+    }
+
+    /// <summary>
+    ///     ABI v59: loads the plugin with this id. For a saved choice, because the order of the
+    ///     plugins in a file can change with an update. The <c>list</c> command of
+    ///     <c>juce_vst_host.exe</c> gives the ids of a file.
+    /// </summary>
+    /// <param name="path">The bundle path.</param>
+    /// <param name="pluginId">Eight hex digits.</param>
+    /// <exception cref="FileNotFoundException">No such bundle.</exception>
+    /// <exception cref="JuceAudioException">The load failed. The status is
+    /// <see cref="JuceAudioStatus.NotFound" /> when the file has no plugin with this id. No other
+    /// one is loaded instead.</exception>
+    public JuceAudioPlugin LoadPlugin(string path, string pluginId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pluginId);
+        return LoadPlugin(path, 0, pluginId);
+    }
+
+    private JuceAudioPlugin LoadPlugin(string path, int componentIndex, string? pluginId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
         // Acquire BEFORE the existence probe: a disposed engine must report
         // ObjectDisposedException, not FileNotFoundException, whatever the path.
         var h = Acquire();
         try
         {
-            if (!File.Exists(path) && !Directory.Exists(path))
-                throw new FileNotFoundException($"VST3 not found at '{path}'.", path);
-            var status = NativeMethods.PluginLoadVst3Component(h, path, componentIndex, out var handle);
-            if (status != NativeMethods.DcaStatus.Ok || handle == nint.Zero)
-                throw new JuceAudioException(
-                    $"plugin_load_vst3 failed for '{path}' component {componentIndex} with {status}.",
-                    status, "plugin_load_vst3");
-            return Track(new JuceAudioPlugin(handle, path));
+            return Track(Vst3PluginLoader.Load(h, path, componentIndex, pluginId));
         }
         finally { Release(); }
     }
@@ -2195,13 +2210,7 @@ public sealed partial class JuceAudioEngine : IDisposable
     /// disposed engine.
     /// </summary>
     /// <param name="gain">Linear gain; 1.0 is unity.</param>
-    public void SetInstrumentGain(float gain)
-    {
-        var h = TryAcquire();
-        if (h == nint.Zero) return;
-        try { WarnIfFailed(NativeMethods.EngineSetInstrumentGain(h, gain), "engine_set_instrument_gain"); }
-        finally { Release(); }
-    }
+    public void SetInstrumentGain(float gain) => SetGain(NativeMethods.EngineSetInstrumentGain, gain, "engine_set_instrument_gain");
 
     /// <summary>
     /// List names of all available MIDI input devices. The index of a
@@ -2367,24 +2376,30 @@ public sealed partial class JuceAudioEngine : IDisposable
     /// <param name="sources">Sources of this engine, such as a song and its stems.</param>
     /// <param name="position">Target position from the start of the files.</param>
     /// <param name="play">False leaves playing sources playing and stopped ones stopped.</param>
-    public void SeekTogether(IReadOnlyList<JuceAudioSource> sources, TimeSpan position, bool play)
-    {
-        if (sources.Count == 0) return;
-        var handles = new nint[sources.Count];
-        var pinned = 0;
-        var h = Acquire();
-        try
-        {
-            for (; pinned < handles.Length; pinned++) handles[pinned] = sources[pinned].AcquireForEngineCall();
-            Check(NativeMethods.EngineSeekSources(h, handles, handles.Length, position.TotalSeconds, play ? 1 : 0),
-                "engine_seek_sources");
-        }
-        finally
-        {
-            while (pinned > 0) sources[--pinned].ReleaseForEngineCall();
-            Release();
-        }
-    }
+    public void SeekTogether(IReadOnlyList<JuceAudioSource> sources, TimeSpan position, bool play) =>
+        SourceGroupCalls.Seek(_owner, sources, position, play);
+
+    /// <summary>
+    /// Lets newly opened stems join <paramref name="song"/> where it is, without moving it
+    /// (<c>dca_engine_join_stems</c>, ABI v57). A slowed song has been read ahead of what is heard. The stems start
+    /// at that position, to the sample, so nothing is skipped. All of them, and the song, must be
+    /// <see cref="JuceAudioSource.StemGrouped"/>.
+    /// </summary>
+    /// <param name="song">The song, playing or paused.</param>
+    /// <param name="stems">The stems, without the song.</param>
+    /// <param name="play">True starts the stems, false only moves them.</param>
+    /// <param name="muteSong">True sets the volume of the song to 0 in the same step, because the stems replace it.</param>
+    public void JoinStems(JuceAudioSource song, IReadOnlyList<JuceAudioSource> stems, bool play, bool muteSong) =>
+        SourceGroupCalls.Join(_owner, song, stems, play, muteSong);
+
+    /// <summary>
+    /// Call it right before <see cref="JoinStems"/> (<c>dca_engine_buffer_stems</c>, ABI v57). Stems over the preload
+    /// budget are streamed, and would join with a short silence. This waits until they have read enough at the position
+    /// of the song, while it plays on. Returns at once when no stem is streamed.
+    /// </summary>
+    /// <returns>False when <paramref name="timeout"/> was over first. The stems can join then too.</returns>
+    public bool BufferStems(JuceAudioSource song, IReadOnlyList<JuceAudioSource> stems, TimeSpan timeout) =>
+        SourceGroupCalls.Buffer(_owner, song, stems, timeout);
 
     private IReadOnlyList<JuceAudioDevice> EnumerateLive(bool isInput)
     {

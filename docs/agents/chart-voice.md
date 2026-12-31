@@ -178,8 +178,16 @@ where the Karoryfer sets were recorded.
   every pitch's loudest layer to 0.5 and compresses the softer layers' relation
   to the 0.35 power (the recordings span ~23 dB p..f); `SampleInstrument::artLevel`
   (and `zoneLevel` for the articulation pack) balances the kinds of recording
-  against a sustained note (a default guitar note peaks near -16 dBFS, a bass
-  note near -11 dBFS, a full strum keeps headroom). Those balances are MEASURED
+  against a sustained note. A recorded guitar note peaks near -16 dBFS, but the
+  pickup model adds 4 to 6 dB: the default bridge humbucker is near -10 dBFS and
+  a full strum near 0. Tones are made for a guitar whose strum peaks at -18, and
+  the same phrase is 11 to 15 LU louder with this voice (a bass 5 to 8). So
+  `kGuitarVoiceDrive` (-10 dB) and `kBassVoiceDrive` (-4 dB) in `AudioEngine.h`
+  turn it down in front of an amp. A clean guitar tone loses all of that, a driven
+  one hardly any, so `kGuitarVoiceMakeup` gives 4 dB back behind the chart's rig: the
+  default clean tone is then as loud as with the phrase it was measured with, driven
+  ones are 2 to 5 LU louder. It is left out while plugins, the sandbox or the game
+  insert follow, because they would hear it. Those balances are MEASURED
   (#52): a muted pluck (dead note) peaks ~3 dB (guitar) / ~5 dB (bass) above an
   ordinary note on the held-out Karoryfer sets — a dead note at the old 0.35 was
   a faint tick 9 dB under the notes; a palm mute peaks like an open note, a pinch

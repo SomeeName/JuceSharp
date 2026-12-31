@@ -8,8 +8,8 @@ namespace JuceSharp.Tests;
 /// An exception thrown out of an <c>extern "C"</c> export does not become an
 /// error code — it unwinds through the caller's C frames, which is undefined
 /// behaviour and in practice <c>std::terminate</c>. The ABI has a
-/// <c>guard()</c> helper for exactly this, and the list below names the 72 of the
-/// header's 243 exports that reach code which can throw. (Re-measure both numbers
+/// <c>guard()</c> helper for exactly this, and the list below names the 77 of the
+/// header's 249 exports that reach code which can throw. (Re-measure both numbers
 /// rather than carrying them forward — <see cref="TheHeaderExportCount_IsWhatThisFileClaims" />
 /// now does it for you. It was 23 of 148 when this lint was written and 36 of 162
 /// when the wave-2 audit corrected it, which was ALREADY stale the day it was
@@ -57,6 +57,8 @@ public sealed class AbiExceptionGuardLintTests
         "dca_rsamp_set_table",
         "dca_engine_destroy",
         "dca_engine_seek_sources",
+        "dca_engine_join_stems",
+        "dca_engine_buffer_stems",
         "dca_engine_enumerate_output_devices",
         "dca_engine_enumerate_input_devices",
         // ABI v49: the channel names come from JUCE's device as a StringArray.
@@ -90,6 +92,7 @@ public sealed class AbiExceptionGuardLintTests
         // VST3 scan at that.
         "dca_plugin_count_vst3_components",
         "dca_plugin_load_vst3_component",
+        "dca_plugin_load_vst3_by_id",
         // dca_engine_dsp_get_node_type copies a std::string out of the chain.
         "dca_engine_dsp_get_node_type",
         // These three reach DspChain::publishListLocked, which does
@@ -100,6 +103,8 @@ public sealed class AbiExceptionGuardLintTests
         "dca_engine_dsp_move_node",
         "dca_engine_dsp_set_bypass",
         "dca_engine_dsp_set_node_branch",
+        "dca_engine_dsp_set_node_lane",
+        "dca_engine_dsp_set_lanes_for_player",
         // ABI v34. The edit scope allocates the shadow (editAdded_/editRemoved_)
         // and commit publishes up to two ordering snapshots; set_node_sidechain
         // publishes as well. Named here so removing a guard from one of them

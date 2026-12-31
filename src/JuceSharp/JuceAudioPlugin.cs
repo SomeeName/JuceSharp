@@ -18,6 +18,9 @@ public sealed class JuceAudioPlugin : IDisposable, INativeChild, IJuceAudioPlugi
     /// <summary>Path the plugin was loaded from.</summary>
     public string Path { get; }
 
+    /// <summary>The id the plugin was loaded by, or null if it was loaded by its position in the file.</summary>
+    public string? PluginId { get; }
+
     /// <summary>True after <see cref="Dispose()"/> has run.</summary>
     public bool IsDisposed => !(_owner?.IsAlive ?? false);
 
@@ -69,7 +72,7 @@ public sealed class JuceAudioPlugin : IDisposable, INativeChild, IJuceAudioPlugi
 
     private void Release() => _owner?.Release();
 
-    internal JuceAudioPlugin(nint handle, string path)
+    internal JuceAudioPlugin(nint handle, string path, string? pluginId = null)
     {
         if (handle == nint.Zero)
         {
@@ -81,6 +84,7 @@ public sealed class JuceAudioPlugin : IDisposable, INativeChild, IJuceAudioPlugi
         }
         _owner = new NativeHandleOwner(handle);
         Path   = path;
+        PluginId = pluginId;
 
         _editorClosedThunk = _ =>
         {

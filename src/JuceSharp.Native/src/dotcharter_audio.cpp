@@ -18,6 +18,7 @@
 #include "wem/WemVorbisEncoder.h"
 #include "dsp/voice/dcvoice_pickup.h"
 #include "dsp/cores/dcdsp_rsamp_table.h"
+#include "Vst3PluginId.h"
 #if DOTCHARTER_DSP_NEURAL
   // For dcrig::setNamLogSink only — NeuralAudio's own headers stay scoped to
   // NamAmpModule.cpp, exactly as DspModuleFactory.cpp includes this header.
@@ -1665,6 +1666,15 @@ DCA_API dca_status DCA_CALL dca_engine_set_input_gain(dca_engine_t handle, float
     return DCA_OK;
 }
 
+DCA_API dca_status DCA_CALL dca_engine_set_guitar_gain(dca_engine_t handle, float g)
+{
+    auto* e = reinterpret_cast<Engine*>(handle);
+    if (!e) return DCA_ERR_INVALID_ARG;
+    if (!dcabi::finite(g) || g < 0.0f || g > 4.0f) return DCA_ERR_INVALID_ARG;
+    e->impl.setGuitarGain(g);
+    return DCA_OK;
+}
+
 DCA_API dca_status DCA_CALL dca_engine_get_input_peak(dca_engine_t handle, float* out)
 {
     if (!out) return DCA_ERR_INVALID_ARG;
@@ -3026,6 +3036,26 @@ DCA_API dca_status DCA_CALL dca_engine_dsp_get_node_sidechain(dca_engine_t handl
 });
 }
 
+// ---- Lanes (ABI v58) --------------------------------------------------------
+
+DCA_API dca_status DCA_CALL dca_engine_dsp_set_node_lane(dca_engine_t handle, int32_t node_id, int32_t lane)
+{
+    return guard("dca_engine_dsp_set_node_lane", [&]() -> dca_status {
+    auto* e = reinterpret_cast<Engine*>(handle);
+    if (!e) return DCA_ERR_INVALID_ARG;
+    return e->impl.dspSetNodeLane(node_id, (int) lane) ? DCA_OK : DCA_ERR_INVALID_ARG;
+});
+}
+
+DCA_API dca_status DCA_CALL dca_engine_dsp_set_lanes_for_player(dca_engine_t handle, int32_t player, int32_t lanes)
+{
+    return guard("dca_engine_dsp_set_lanes_for_player", [&]() -> dca_status {
+    auto* e = reinterpret_cast<Engine*>(handle);
+    if (!e) return DCA_ERR_INVALID_ARG;
+    return e->impl.dspSetLanes((int) player, (int) lanes) ? DCA_OK : DCA_ERR_INVALID_ARG;
+});
+}
+
 // ---- Branch delay compensation (ABI v34) -----------------------------------
 
 DCA_API dca_status DCA_CALL dca_engine_dsp_set_branch_pdc_for_player(dca_engine_t handle, int32_t player,
@@ -4066,6 +4096,53 @@ DCA_API dca_status DCA_CALL dca_engine_seek_sources(dca_engine_t engine, const d
     });
 }
 
+/// The sources of dca_engine_join_stems. False when one of them is wrong.
+static bool stemsToJoin(const Source* song, const dca_source_t* stems, int32_t count,
+                        std::vector<dotcharter::TransportSource*>& transports)
+{
+    for (int32_t i = 0; i < count; ++i)
+    {
+        auto* p = reinterpret_cast<Source*>(stems[i]);
+        if (!p || !p->transport || p == song) return false;
+        transports.push_back(p->transport.get());
+    }
+    return true;
+}
+
+DCA_API dca_status DCA_CALL dca_engine_join_stems(dca_engine_t engine, dca_source_t song, const dca_source_t* stems,
+                                                  int32_t count, int32_t play, int32_t mute_song)
+{
+    auto* e = reinterpret_cast<Engine*>(engine);
+    auto* s = reinterpret_cast<Source*>(song);
+    if (!e || !s || !s->transport || !stems || count < 1) return DCA_ERR_INVALID_ARG;
+    return guard("dca_engine_join_stems", [&]() -> dca_status
+    {
+        std::vector<dotcharter::TransportSource*> transports;
+        // The group only holds sources of its own engine.
+        return stemsToJoin(s, stems, count, transports)
+                && e->impl.joinStems(s->transport.get(), transports.data(), count, play != 0, mute_song != 0)
+            ? DCA_OK : DCA_ERR_INVALID_ARG;
+    });
+}
+
+DCA_API dca_status DCA_CALL dca_engine_buffer_stems(dca_engine_t engine, dca_source_t song, const dca_source_t* stems,
+                                                    int32_t count, int32_t timeout_ms, int32_t* out_ready)
+{
+    if (out_ready) *out_ready = 0;
+    auto* e = reinterpret_cast<Engine*>(engine);
+    auto* s = reinterpret_cast<Source*>(song);
+    if (!e || !s || !s->transport || !stems || count < 1 || !out_ready) return DCA_ERR_INVALID_ARG;
+    return guard("dca_engine_buffer_stems", [&]() -> dca_status
+    {
+        std::vector<dotcharter::TransportSource*> transports;
+        bool ready = false;
+        if (! stemsToJoin(s, stems, count, transports) || ! e->impl.bufferStems(s->transport.get(), transports.data(), count, timeout_ms, ready))
+            return DCA_ERR_INVALID_ARG;
+        *out_ready = ready ? 1 : 0;
+        return DCA_OK;
+    });
+}
+
 // A dead source answered "0.0 seconds, DCA_OK" here until 0.48: a plausible
 // number, not an error, from the two exports a playhead is built out of. The
 // third member of the family (dca_source_get_audible_position_seconds, below)
@@ -4307,14 +4384,13 @@ DCA_API dca_status DCA_CALL dca_plugin_load_vst3(dca_engine_t engine, const char
     return dca_plugin_load_vst3_component(engine, path, 0, out);
 }
 
-DCA_API dca_status DCA_CALL dca_plugin_load_vst3_component(dca_engine_t engine, const char* path,
-                                                           int32_t component_index, dca_plugin_t* out)
+// Loads the plugin whose position `pick` returns. -1 means that the file doesn't have the wanted
+// one: `missing` is returned then, and no other plugin is loaded, because a saved rig would
+// come back as a different effect with nothing saying so.
+static dca_status loadVst3(Engine* eng, const char* path, dca_status missing,
+                           const std::function<int(const juce::OwnedArray<juce::PluginDescription>&)>& pick,
+                           dca_plugin_t* out)
 {
-    if (!engine || !out || path == nullptr || component_index < 0) return DCA_ERR_INVALID_ARG;
-    *out = nullptr;
-    return guard("dca_plugin_load_vst3_component", [&]() -> dca_status {
-
-    auto* eng = reinterpret_cast<Engine*>(engine);
     auto& host = JuceHost::instance();
     host.ensureStarted();
 
@@ -4324,7 +4400,7 @@ DCA_API dca_status DCA_CALL dca_plugin_load_vst3_component(dca_engine_t engine, 
 
     juce::String err;
     std::unique_ptr<juce::AudioPluginInstance> inst;
-    bool badIndex = false;
+    bool notThere = false;
 
     host.callSync([&]
     {
@@ -4335,23 +4411,21 @@ DCA_API dca_status DCA_CALL dca_plugin_load_vst3_component(dca_engine_t engine, 
             err = "VST3: no descriptors for " + pluginPath;
             return;
         }
-        // REJECTED, never clamped: a bundle that declares two plugins and is
-        // asked for the third must not quietly hand back the first, or a saved
-        // rig reloads as a different effect with nothing saying so.
-        if (component_index >= descs.size())
+        const int index = pick(descs);
+        if (index < 0)
         {
-            badIndex = true;
-            err = "VST3: component " + juce::String((int) component_index) + " of " + pluginPath
-                + " does not exist (" + juce::String(descs.size()) + " declared)";
+            notThere = true;
+            err = "VST3: the wanted plugin of " + pluginPath + " does not exist ("
+                + juce::String(descs.size()) + " declared)";
             return;
         }
-        inst = host.vst3().createInstanceFromDescription(*descs[(int) component_index], sr, blk, err);
+        inst = host.vst3().createInstanceFromDescription(*descs[index], sr, blk, err);
     });
 
-    if (badIndex)
+    if (notThere)
     {
         emitLog(DCA_LOG_ERROR, err.toRawUTF8());
-        return DCA_ERR_INVALID_ARG;
+        return missing;
     }
 
     if (inst == nullptr)
@@ -4371,6 +4445,28 @@ DCA_API dca_status DCA_CALL dca_plugin_load_vst3_component(dca_engine_t engine, 
     *out = reinterpret_cast<dca_plugin_t>(p);
     emitLog(DCA_LOG_INFO, ("VST3 loaded: " + pluginPath).toRawUTF8());
     return DCA_OK;
+}
+
+DCA_API dca_status DCA_CALL dca_plugin_load_vst3_component(dca_engine_t engine, const char* path,
+                                                           int32_t component_index, dca_plugin_t* out)
+{
+    if (!engine || !out || path == nullptr || component_index < 0) return DCA_ERR_INVALID_ARG;
+    *out = nullptr;
+    return guard("dca_plugin_load_vst3_component", [&]() -> dca_status {
+        return loadVst3(reinterpret_cast<Engine*>(engine), path, DCA_ERR_INVALID_ARG,
+            [&](const auto& descs) { return component_index < descs.size() ? (int) component_index : -1; }, out);
+    });
+}
+
+DCA_API dca_status DCA_CALL dca_plugin_load_vst3_by_id(dca_engine_t engine, const char* path,
+                                                       const char* plugin_id, dca_plugin_t* out)
+{
+    if (out) *out = nullptr;
+    if (!engine || !out || path == nullptr || plugin_id == nullptr || *plugin_id == 0) return DCA_ERR_INVALID_ARG;
+    return guard("dca_plugin_load_vst3_by_id", [&]() -> dca_status {
+        const juce::String id(juce::CharPointer_UTF8{plugin_id});
+        return loadVst3(reinterpret_cast<Engine*>(engine), path, DCA_ERR_NOT_FOUND,
+            [&](const auto& descs) { return dotcharter::indexOfVst3Plugin(descs, id); }, out);
     });
 }
 

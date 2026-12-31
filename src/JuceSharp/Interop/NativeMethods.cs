@@ -119,7 +119,7 @@ internal static class NativeMethods
     ///         The v19 pair is seat 0's bridge.
     ///     </para>
     /// </summary>
-    internal const uint   ExpectedAbiVersion = 55;
+    internal const uint   ExpectedAbiVersion = 59;
 
     /// <summary>Mirrors <c>DCA_MAX_PLAYERS</c>: how many independent live-input
     /// rigs (seats) the native engine hosts. Each has its own DSP chain, VST3
@@ -375,6 +375,9 @@ internal static class NativeMethods
     [DllImport(LibName, EntryPoint = "dca_engine_set_input_gain",    CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus EngineSetInputGain(nint engine, float gain);
 
+    [DllImport(LibName, EntryPoint = "dca_engine_set_guitar_gain",   CallingConvention = CallingConvention.Cdecl)]
+    internal static extern DcaStatus EngineSetGuitarGain(nint engine, float gain);
+
     [DllImport(LibName, EntryPoint = "dca_engine_set_input_pitch_shift", CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus EngineSetInputPitchShift(nint engine, float semitones);
 
@@ -511,36 +514,6 @@ internal static class NativeMethods
         public double TimeSeconds;
         public float  Semitones;
         public int    Reserved;
-    }
-
-    // dca_chart_source_status — cbSize-style like DcaXrunStats; 112 bytes (v40
-    // appended the last six fields to the v38 80).
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct DcaChartSourceStatus
-    {
-        public int    StructBytes;
-        public int    Enabled;
-        public int    Voice;
-        public int    Mode;
-        public int    NoteCount;
-        public int    ActiveVoices;
-        public int    ClockBound;
-        public int    ClockPlaying;
-        public long   NotesStarted;
-        public long   NotesChased;
-        public long   NotesDropped;
-        public double SongSeconds;
-        public float  Gain;
-        public float  Reserved0;
-        public double OffsetSeconds;
-        // ---- ABI v40 ----
-        public int    Model;
-        public int    Pickup;
-        public uint   InstrumentFlags;
-        public int    Sampled;
-        public long   PackBytes;
-        public int    VoiceLoaded;
-        public int    Reserved1;
     }
 
     // dca_chart_model_info (ABI v40) — cbSize-style; 48 bytes.
@@ -988,14 +961,10 @@ internal static class NativeMethods
 
     // --- Plugins -----------------------------------------------------------
 
-    [DllImport(LibName, EntryPoint = "dca_plugin_load_vst3", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern DcaStatus PluginLoadVst3(nint engine,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string path, out nint plugin);
-
     // ABI v33: one .vst3 bundle may declare SEVERAL plugins. Until v33 this ABI
     // took descriptor 0 and nothing else, so every component past the first was
     // unreachable — and unreported, because loading the bundle looked like it
-    // worked. PluginLoadVst3 above is exactly component 0.
+    // worked. Component 0 is the same as the export dca_plugin_load_vst3.
     [DllImport(LibName, EntryPoint = "dca_plugin_count_vst3_components", CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus PluginCountVst3Components(
         [MarshalAs(UnmanagedType.LPUTF8Str)] string path, out int count);
@@ -1003,6 +972,11 @@ internal static class NativeMethods
     [DllImport(LibName, EntryPoint = "dca_plugin_load_vst3_component", CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus PluginLoadVst3Component(nint engine,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int componentIndex, out nint plugin);
+
+    // ABI v59: the same by the id that the host program's `list` command reports.
+    [DllImport(LibName, EntryPoint = "dca_plugin_load_vst3_by_id", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern DcaStatus PluginLoadVst3ById(nint engine,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string path, [MarshalAs(UnmanagedType.LPUTF8Str)] string pluginId, out nint plugin);
 
     [DllImport(LibName, EntryPoint = "dca_plugin_unload",            CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus PluginUnload          (nint plugin);
@@ -1036,19 +1010,6 @@ internal static class NativeMethods
     [DllImport(LibName, EntryPoint = "dca_plugin_detach_from_instrument", CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus PluginDetachFromInstrument(nint plugin);
 
-    // --- ABI v19: out-of-process VST bridge --------------------------------
-
-    [DllImport(LibName, EntryPoint = "dca_engine_set_remote_bridge", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern DcaStatus EngineSetRemoteBridge(nint engine,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string? shmName,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string? requestEventName,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string? responseEventName,
-        int enable);
-
-    [DllImport(LibName, EntryPoint = "dca_engine_get_remote_bridge_stats", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern DcaStatus EngineGetRemoteBridgeStats(nint engine,
-        out uint processed, out uint timeouts, out uint heartbeat);
-
     // --- ABI v50: one sandbox bridge per seat --------------------------------
 
     [DllImport(LibName, EntryPoint = "dca_engine_set_remote_bridge_for_player", CallingConvention = CallingConvention.Cdecl)]
@@ -1077,6 +1038,13 @@ internal static class NativeMethods
     // ABI v55: several sources to one position, between two audio blocks.
     [DllImport(LibName, EntryPoint = "dca_engine_seek_sources", CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus EngineSeekSources(nint engine, [In] nint[] sources, int count, double seconds, int play);
+
+    // ABI v57: stems join the playing song without moving it.
+    [DllImport(LibName, EntryPoint = "dca_engine_join_stems", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern DcaStatus EngineJoinStems(nint engine, nint song, [In] nint[] stems, int count, int play, int muteSong);
+
+    [DllImport(LibName, EntryPoint = "dca_engine_buffer_stems", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern DcaStatus EngineBufferStems(nint engine, nint song, [In] nint[] stems, int count, int timeoutMs, out int ready);
 
     [DllImport(LibName, EntryPoint = "dca_plugin_save_state", CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus PluginSaveState(nint plugin,
@@ -1272,6 +1240,14 @@ internal static class NativeMethods
 
     [DllImport(LibName, EntryPoint = "dca_engine_dsp_get_editing_for_player", CallingConvention = CallingConvention.Cdecl)]
     internal static extern DcaStatus EngineDspGetEditingForPlayer(nint engine, int player, out int editing);
+
+    // --- ABI v58: a fade between two rigs ------------------------------------
+
+    [DllImport(LibName, EntryPoint = "dca_engine_dsp_set_node_lane", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern DcaStatus EngineDspSetNodeLane(nint engine, int nodeId, int lane);
+
+    [DllImport(LibName, EntryPoint = "dca_engine_dsp_set_lanes_for_player", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern DcaStatus EngineDspSetLanesForPlayer(nint engine, int player, int lanes);
 
     // --- ABI v34: branch delay compensation --------------------------------
     // ON by default. Summing parallel branches of different latency is a comb

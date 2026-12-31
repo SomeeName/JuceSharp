@@ -50,6 +50,7 @@ public sealed class FakeJuceAudioEngine : IJuceAudioEngine
     public void SetDeviceType(string typeName, string outputDeviceId, string inputDeviceId, uint outputChannelMask, uint inputChannelMask) => Record("SetDeviceType");
     public void SetMonitorGain(float gain) => Record("SetMonitorGain");
     public void SetInputGain(float gain) => Record("SetInputGain");
+    public void SetGuitarGain(float gain) => Record("SetGuitarGain");
     public void SetInputPitchShift(float semitones) => Record("SetInputPitchShift");
     public void SetInputPitchShift(int player, float semitones) => Record("SetInputPitchShift");
     public void SetInputPitchShiftMode(int mode) => Record("SetInputPitchShiftMode");
@@ -161,6 +162,8 @@ public sealed class FakeJuceAudioEngine : IJuceAudioEngine
     public int MasterLimiterLatencySamples { get { Record("MasterLimiterLatencySamples"); return default; } }
     public void SetInstrumentGain(float gain) => Record("SetInstrumentGain");
     public void SeekTogether(System.Collections.Generic.IReadOnlyList<JuceSharp.JuceAudioSource> sources, System.TimeSpan position, bool play) => Record("SeekTogether");
+    public void JoinStems(JuceSharp.JuceAudioSource song, System.Collections.Generic.IReadOnlyList<JuceSharp.JuceAudioSource> stems, bool play, bool muteSong) => Record("JoinStems");
+    public bool BufferStems(JuceSharp.JuceAudioSource song, System.Collections.Generic.IReadOnlyList<JuceSharp.JuceAudioSource> stems, System.TimeSpan timeout) { Record("BufferStems"); return default; }
     public System.Collections.Generic.IReadOnlyList<JuceSharp.JuceAudioDevice> EnumerateOutputDevicesLive() { Record("EnumerateOutputDevicesLive"); return default; }
     public System.Collections.Generic.IReadOnlyList<JuceSharp.JuceAudioDevice> EnumerateInputDevicesLive() { Record("EnumerateInputDevicesLive"); return default; }
     public System.Collections.Generic.IReadOnlyList<string> GetChannelNames(bool isInput, string deviceName = null) { Record("GetChannelNames"); return default; }
@@ -175,6 +178,7 @@ public sealed class FakeJuceAudioEngine : IJuceAudioEngine
     public JuceSharp.IJuceAudioSource OpenMemory(System.ReadOnlySpan<byte> bytes, string formatHint) { Record("OpenMemory"); return default; }
     public JuceSharp.IJuceAudioPlugin LoadPlugin(string path) { Record("LoadPlugin"); return default; }
     public JuceSharp.IJuceAudioPlugin LoadPlugin(string path, int componentIndex) { Record("LoadPlugin"); return default; }
+    public JuceSharp.IJuceAudioPlugin LoadPlugin(string path, string pluginId) { Record("LoadPlugin"); return default; }
     public JuceSharp.IJuceMidiInput OpenMidiInput(int deviceIndex, System.Action<JuceSharp.JuceMidiMessage> handler) { Record("OpenMidiInput"); return default; }
     public JuceSharp.IJuceMidiInput OpenMidiInput(int deviceIndex, JuceSharp.JuceMidiSpanHandler handler) { Record("OpenMidiInput"); return default; }
 

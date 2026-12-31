@@ -107,6 +107,13 @@ public:
         bass_.reset(); mid_.reset(); treble_.reset(); presence_.reset(); resonance_.reset();
     }
 
+    /// AUDIO THREAD. Both gains jump to their knobs, without a ramp.
+    void startAtTargets()
+    {
+        preSmooth_.snapToTarget();
+        postSmooth_.snapToTarget();
+    }
+
     /// AUDIO THREAD ONLY (via the adapter's ParamMailbox) — it recomputes
     /// multi-word biquad coefficients in place.
     void setParams(const AmpFaceParams& p)

@@ -15009,6 +15009,489 @@ void scenarioPackedStemsSlowedAndLooped()
     endScenario();
 }
 
+// ---------------------------------------------------------------------------
+// DotCharter #2487: the song is in the same group as its stems.
+// ---------------------------------------------------------------------------
+
+/// Different music for each index: a hit twice a second and a falling tone. Below 0 silence.
+/// From the frame `doubleFrom` on it is exactly twice as loud.
+juce::MemoryBlock makeGroupSong(int index, int seconds, int64_t doubleFrom = -1)
+{
+    juce::AudioBuffer<float> song(2, seconds * 48000);
+    juce::Random rng(2487 + index);
+    song.clear();
+    for (int i = 0; index >= 0 && i < song.getNumSamples(); ++i)
+    {
+        const double t = i / 48000.0, beat = std::fmod(t + 0.07 * index, 0.5);
+        const double tone = std::exp(-5.0 * beat) * std::sin(6.283185307179586 * 110.0 * (index + 1) * t);
+        for (int c = 0; c < 2; ++c)
+            song.setSample(c, i, (float) (0.12 * tone + 0.05 * std::exp(-50.0 * beat) * (rng.nextDouble() * 2.0 - 1.0)));
+    }
+    juce::MemoryBlock wav;
+    std::unique_ptr<juce::OutputStream> out = std::make_unique<juce::MemoryOutputStream>(wav, false);
+    auto writer = juce::WavAudioFormat().createWriterFor(out, juce::AudioFormatWriterOptions{}
+        .withSampleRate(48000.0).withNumChannels(2).withBitsPerSample(16));
+    if (writer != nullptr) writer->writeFromAudioSampleBuffer(song, 0, song.getNumSamples());
+    writer.reset();
+    if (doubleFrom >= 0)
+    {
+        const std::string_view bytes(static_cast<const char*>(wav.getData()), wav.getSize());
+        const auto data = bytes.find("data");
+        RT_CHECK(data != bytes.npos, "no samples in the WAV file");
+        auto* const samples = reinterpret_cast<int16_t*>(static_cast<char*>(wav.getData()) + data + 8);
+        for (int64_t i = doubleFrom * 2; i < (int64_t) song.getNumSamples() * 2; ++i) samples[i] = (int16_t) (samples[i] * 2);
+    }
+    return wav;
+}
+
+/// Keeps the thread that reads streamed files busy, like a slow disk.
+struct SlowDisk final : juce::TimeSliceClient
+{
+    explicit SlowDisk(juce::TimeSliceThread& reader) : reader_(reader)
+    {
+        reader_.addTimeSliceClient(this);
+        busy_.wait();
+    }
+    ~SlowDisk() override
+    {
+        go_.signal();
+        reader_.removeTimeSliceClient(this);
+    }
+    int useTimeSlice() override { busy_.signal(); go_.wait(); return -1; }
+
+private:
+    juce::TimeSliceThread& reader_;
+    juce::WaitableEvent busy_, go_{ true };
+};
+
+struct GroupRun
+{
+    std::vector<int> songs;          ///< which music each source plays. The first source is the song
+    float            tempo = 1.0f, pitch = 0.0f;
+    bool             songGrouped = true;
+    bool             songJoinsLast = false;
+    float            volume = 1.0f;       ///< of the song
+    float            stemVolumeStep = 0.0f;   ///< odd volumes, so that the order of the sum shows in the last bit
+    float            tempoLater = 0.0f;   ///< set a second after the start
+    bool             stemsComeAndGo = false;   ///< silent stems join after 0.5 s and leave after 1.5 s
+    std::vector<int> joining;             ///< music of the stems that join the playing song after 1.5 s
+    bool             joinMutesSong = false;
+    int64_t*         joinedAt = nullptr;  ///< gets the frame at which they start
+    int64_t          doubleFrom = -1;     ///< the song gets twice as loud at this frame
+    int              joinSeconds = 6;     ///< length of the stems that join
+    int              songRate = 0, joinRate = 0;   ///< not 0: a plain tone in a file with this rate
+    bool             joinStreamed = false;   ///< they don't fit into the preload budget
+    int              bufferMs = 60000;       ///< how long streamed ones may read before they join
+};
+
+/// Two and a half seconds of what the device gets. Empty when it failed.
+std::vector<float> playGroup(const GroupRun& run)
+{
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); return {}; }
+    auto& engine = fx.engine();
+    engine.setStretchFaster(true);   // must not reach the group
+
+    std::vector<std::unique_ptr<TransportSource>> sources;
+    std::vector<TransportSource*> all;
+    const auto open = [&](int music)
+    {
+        const bool isSong = sources.empty();
+        const int seconds = isSong ? 6 : run.joinSeconds, rate = isSong ? run.songRate : run.joinRate;
+        const auto wav = rate > 0 ? makeWavBlob(seconds, rate, 220.0) : makeGroupSong(music, seconds, isSong ? run.doubleFrom : -1);
+        sources.push_back(std::make_unique<TransportSource>(engine));
+        const auto err = sources.back()->openMemory(wav.getData(), wav.getSize(), "wav");
+        if (err.isNotEmpty()) fail("openMemory failed: " + err.toStdString());
+        all.push_back(sources.back().get());
+    };
+    for (const int music : run.songs) open(music);
+    all[0]->setVolume(run.volume);
+    for (size_t i = 1; i < all.size(); ++i) all[i]->setVolume(1.0f - run.stemVolumeStep * (float) i);
+    engine.setSongClockSource(all[0]);
+    if (run.songGrouped && ! run.songJoinsLast) engine.setSourceStemGrouped(all[0], true);
+    for (size_t i = 1; i < all.size(); ++i) engine.setSourceStemGrouped(all[i], true);
+    if (run.songGrouped && run.songJoinsLast) engine.setSourceStemGrouped(all[0], true);
+
+    const auto setTempo = [&](float tempo)
+    {
+        engine.setStemGroupTempo(tempo);
+        if (! run.songGrouped) all[0]->setTempoFactor(tempo);
+    };
+    setTempo(run.tempo);
+    engine.setStemGroupPitch(run.pitch);
+    if (! run.songGrouped) all[0]->setPitchSemitones(run.pitch);
+    RT_CHECK(engine.stemGroupUsesFinerForTest(), "the group's stretcher isn't the finer one");
+    RT_CHECK(engine.stemGroupBuildsForTest() == 1,
+             "the group built its stretcher " + std::to_string(engine.stemGroupBuildsForTest()) + " times");
+    for (const auto* s : all)
+        RT_CHECK(! s->isStretcherBypassed() || ! s->holdsStretcherForTest(), "a source in the group keeps a stretcher of its own");
+    fx.pumpWarm(1);   // so that no volume is still on its way when the playing starts
+    engine.seekSources(all.data(), (int) all.size(), 0.5, true);
+
+    const int second = fx.sampleRate() / fx.blockSize();
+    std::vector<float> heard;
+    heard.reserve((size_t) (second * 3 * fx.blockSize() * 2));
+    fx.pumpWarm(1);
+    dcrt::reset();
+    dcrt::arm();
+    std::unique_ptr<SlowDisk> slowDisk;   // until the first block after the join
+    const auto play = [&]
+    {
+        fx.pumpArmed(1);
+        for (const auto& ch : nulldev::manualDevice()->manualOutputBuffers()) heard.insert(heard.end(), ch.begin(), ch.end());
+    };
+    for (int b = 0; b < second * 5 / 2; ++b)
+    {
+        if (b == second && run.tempoLater > 0.0f) setTempo(run.tempoLater);
+        if (run.stemsComeAndGo && b == second / 2)
+        {
+            dcrt::disarm();
+            for (int i = 0; i < 2; ++i)
+            {
+                open(-1);
+                all.back()->play();
+                engine.setSourceStemGrouped(all.back(), true);
+            }
+            dcrt::arm();
+        }
+        if (! run.joining.empty() && b == second * 3 / 2)
+        {
+            dcrt::disarm();
+            if (run.joinStreamed)
+            {
+                engine.preloadPacker().setQuiet(std::chrono::hours(1));   // it would free some of the budget
+                RT_CHECK(engine.reservePreloadBytes(AudioEngine::preloadBudgetBytes() - all[0]->preloadedBytes()), "the budget isn't used up");
+            }
+            for (const int music : run.joining)
+            {
+                open(music);
+                engine.setSourceStemGrouped(all.back(), true);
+                RT_CHECK(all.back()->isPreloaded() != run.joinStreamed, "a stem isn't streamed as the run wants it");
+            }
+            if (run.joinStreamed && run.bufferMs == 0) slowDisk = std::make_unique<SlowDisk>(engine.readAheadThread());
+            // The song plays on while they read, and they have to follow it.
+            bool ready = false;
+            std::atomic<bool> done{ false };
+            std::thread buffering([&]
+            {
+                RT_CHECK(engine.bufferStems(all[0], all.data() + 1, (int) all.size() - 1, run.bufferMs, ready), "the stems were refused");
+                done.store(true);
+            });
+            dcrt::arm();
+            for (int i = 0; run.joinStreamed && i < 20 && ! done.load(); ++i, ++b) { play(); juce::Thread::sleep(1); }
+            dcrt::disarm();
+            buffering.join();
+            RT_CHECK(ready == (! run.joinStreamed || run.bufferMs > 0), "ready is " + std::to_string(ready));
+            RT_CHECK(engine.joinStems(all[0], all.data() + 1, (int) all.size() - 1, true, run.joinMutesSong), "the stems didn't join");
+            if (run.joinedAt != nullptr) *run.joinedAt = std::llround(all.back()->getPositionSeconds() * 48000.0);
+            dcrt::arm();
+        }
+        if (run.stemsComeAndGo && b == second * 3 / 2)
+        {
+            dcrt::disarm();
+            while (sources.size() > run.songs.size()) sources.pop_back();
+            dcrt::arm();
+        }
+        play();
+        slowDisk.reset();
+        // Blocks run much faster here than on a device, so the reader needs the time. Only
+        // after the block: one that comes right after the join must already be complete.
+        for (size_t i = 1; run.joinStreamed && i < all.size(); ++i) all[i]->waitForReadAhead(60000);
+    }
+    dcrt::disarm();
+    if (dcrt::allocCount() > 0) reportHeap("group");
+    RT_CHECK(dcrt::allocCount() == 0, "the callback allocated " + std::to_string(dcrt::allocCount()) + " time(s)");
+    return heard;
+}
+
+float peakOf(const std::vector<float>& x)
+{
+    float peak = 0.0f;
+    for (const float v : x) peak = std::max(peak, std::abs(v));
+    return peak;
+}
+
+/// The largest difference between a * factor and b, in parts of the peak of b.
+double apartBy(const std::vector<float>& a, float factor, const std::vector<float>& b)
+{
+    const float peak = peakOf(b);
+    if (a.size() != b.size() || peak < 0.01f) return 1.0e9;
+    double worst = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) worst = std::max(worst, (double) std::abs(a[i] * factor - b[i]));
+    return worst / peak;
+}
+
+/// A finer and a faster stretcher don't agree on phases, so the song and the same music
+/// as a stem only add up when one stretcher works on their sum.
+void scenarioSongAndStemAddUpAtEverySpeed()
+{
+    beginScenario("RtSongAndTheSameStemAreTwiceAsLoudAtEverySpeed");
+    struct { float tempo, pitch, later; } const cases[] = {
+        { 0.25f, 0.0f, 0.0f }, { 0.6f, 0.0f, 0.0f }, { 0.6f, 2.0f, 0.0f }, { 1.0f, 0.0f, 0.0f },
+        { 1.0f, 0.0f, 0.6f }, { 0.6f, 0.0f, 1.0f }, { 1.5f, 0.0f, 0.0f } };
+    for (const auto& c : cases)
+    {
+        GroupRun run;
+        run.tempo = c.tempo; run.pitch = c.pitch; run.tempoLater = c.later;
+        run.songs = { 1 };
+        const auto once = playGroup(run);
+        run.songs = { 1, 1 };
+        const auto both = playGroup(run);
+        const double off = apartBy(once, 2.0f, both);
+        const auto what = "at " + std::to_string(c.tempo) + ", pitch " + std::to_string(c.pitch) + ", then "
+                        + std::to_string(c.later);
+        note(what + ": off by " + std::to_string(off * 100.0) + " % of the peak");
+        // With a pitch shift Rubber Band itself sounds a little different at another
+        // level (it keeps the formants), so there only the next check counts.
+        RT_CHECK(c.pitch != 0.0f || off < 1.0e-4, what + " the song and the same stem aren't twice as loud as the song");
+        run.songs = { 1 };
+        run.volume = 2.0f;
+        RT_CHECK(both == playGroup(run), what + " they don't sound like the song at double volume");
+    }
+    endScenario();
+}
+
+/// At 100 % nothing is stretched, and the output is what it was with the song outside
+/// of the group, whoever joins first.
+void scenarioGroupedSongAtFullSpeed()
+{
+    beginScenario("RtSongInTheGroupPlaysTheSameBitsAtFullSpeed");
+    GroupRun apart;
+    apart.songs = { 0, 1, 2, 3, 4 };
+    apart.songGrouped = false;
+    apart.stemVolumeStep = 0.137f;
+    const auto before = playGroup(apart);
+    RT_CHECK(peakOf(before) > 0.05f, "nothing is heard, so the comparison says nothing");
+    for (const bool last : { false, true })
+    {
+        GroupRun together = apart;
+        together.songGrouped = true;
+        together.songJoinsLast = last;
+        RT_CHECK(playGroup(together) == before, last ? "other bits when the song joins last" : "other bits when the song joins first");
+    }
+    endScenario();
+}
+
+/// Stems that join and leave don't touch the slowed song.
+void scenarioStemsComeAndGoAroundASlowedSong()
+{
+    beginScenario("RtStemsJoinAndLeaveWithoutAGapInTheSlowedSong");
+    GroupRun run;
+    run.songs = { 1 };
+    run.tempo = 0.6f;
+    const auto alone = playGroup(run);
+    run.stemsComeAndGo = true;
+    const double off = apartBy(alone, 1.0f, playGroup(run));
+    note("off by " + std::to_string(off * 100.0) + " % of the peak");
+    RT_CHECK(off < 1.0e-6, "silent stems that join and leave change the song");
+    endScenario();
+}
+
+/// DotCharter #2657: a slowed song has been read ahead of what is heard. Stems join it
+/// there, so nothing is skipped, and they stay in time to the sample.
+void scenarioStemsJoinWhereTheSongIsRead()
+{
+    beginScenario("RtStemsJoinASongWithoutASkipAtEverySpeed");
+    struct { float tempo, pitch, later; } const cases[] = {
+        { 0.25f, 0.0f, 0.0f }, { 0.6f, 0.0f, 0.0f }, { 0.6f, 2.0f, 0.0f }, { 1.0f, 0.0f, 0.0f },
+        { 0.6f, 0.0f, 1.0f }, { 1.0f, 0.0f, 0.6f }, { 1.5f, 0.0f, 0.0f } };
+    for (const auto& c : cases)
+    {
+        const auto what = "at " + std::to_string(c.tempo) + ", pitch " + std::to_string(c.pitch) + ", then "
+                        + std::to_string(c.later);
+        GroupRun run;
+        run.songs = { 1 };
+        run.tempo = c.tempo; run.pitch = c.pitch; run.tempoLater = c.later;
+        const auto alone = playGroup(run);
+
+        auto silent = run;
+        silent.joining = { -1, -1 };
+        RT_CHECK(peakOf(alone) > 0.05f && playGroup(silent) == alone, what + " silent stems that join change the song");
+
+        int64_t joinedAt = -1;
+        auto same = run;
+        same.joining = { 1 };
+        same.joinedAt = &joinedAt;
+        const auto both = playGroup(same);
+        auto louder = run;
+        louder.doubleFrom = joinedAt;
+        RT_CHECK(both != alone && both == playGroup(louder), what + " the same stem doesn't double the song from the join on");
+
+        // The stem takes the place of the song.
+        same.joinMutesSong = true;
+        const double off = apartBy(alone, 1.0f, playGroup(same));
+        note(what + ": a stem in place of the song is off by " + std::to_string(off * 100.0) + " % of the peak");
+        RT_CHECK(off < 1.0e-3, what + " it is heard when the same stem takes the place of the song");
+    }
+    endScenario();
+}
+
+/// Stems over the preload budget are read from the disk while they play. They join when
+/// enough has been read, so there is no gap.
+void scenarioStreamedStemsJoinOnceTheyAreRead()
+{
+    beginScenario("RtStreamedStemsJoinOnceTheyHaveReadAhead");
+    for (const float tempo : { 1.0f, 0.6f, 1.5f })
+    {
+        const auto what = "at " + std::to_string(tempo);
+        int64_t joinedAt = -1;
+        GroupRun run;
+        run.songs = { 1 };
+        run.tempo = tempo;
+        auto same = run;
+        same.joining = { 1 };
+        same.joinStreamed = true;
+        same.joinedAt = &joinedAt;
+        const auto both = playGroup(same);
+        run.doubleFrom = joinedAt;
+        RT_CHECK(peakOf(both) > 0.05f && both == playGroup(run), what + " the same stem doesn't double the song from the join on");
+    }
+    // After the time limit they join as they are, with the gap. So the check above can see one.
+    int64_t lateAt = -1;
+    GroupRun late;
+    late.songs = { 1 };
+    late.joining = { 1 };
+    late.joinStreamed = true;
+    late.bufferMs = 0;
+    late.joinedAt = &lateAt;
+    const auto gap = playGroup(late);
+    GroupRun full;
+    full.songs = { 1 };
+    full.doubleFrom = lateAt;
+    RT_CHECK(lateAt > 0 && peakOf(gap) > 0.05f && gap != playGroup(full), "the stems have no gap although they had no time to read");
+    endScenario();
+}
+
+/// Song and stems from files with different sample rates.
+void scenarioStemsOfAnotherRateJoin()
+{
+    beginScenario("RtStemsWithAnotherSampleRateJoinTheSong");
+    struct { int song, stem; bool streamed; } const cases[] = {
+        { 48000, 44100, false }, { 44100, 48000, false }, { 96000, 44100, false }, { 48000, 44100, true }, { 44100, 96000, true } };
+    for (const auto& c : cases)
+        for (const float tempo : { 1.0f, 0.6f })
+        {
+            GroupRun run;
+            run.songs = { 1 };
+            run.tempo = tempo; run.songRate = c.song;
+            const auto alone = playGroup(run);
+            run.joining = { 1 };
+            run.joinRate = c.stem; run.joinStreamed = c.streamed; run.joinMutesSong = true;
+            const double off = apartBy(alone, 1.0f, playGroup(run));
+            const auto what = std::to_string(c.song) + " Hz, stem " + std::to_string(c.stem) + (c.streamed ? " Hz streamed" : " Hz")
+                            + " at " + std::to_string(tempo);
+            note(what + ": off by " + std::to_string(off * 100.0) + " % of the peak");
+            // One sample too early or late is 2.9 %.
+            RT_CHECK(off < 5.0e-3, what + " the stem isn't where the song was");
+        }
+    endScenario();
+}
+
+/// A stem that ends before the position of the join stays silent and disturbs nothing.
+void scenarioShortStemJoinsLater()
+{
+    beginScenario("RtAStemThatHasEndedJoinsAsSilence");
+    for (const bool streamed : { false, true })
+        for (const float tempo : { 1.0f, 0.6f })
+        {
+            GroupRun run;
+            run.songs = { 1 };
+            run.tempo = tempo;
+            const auto alone = playGroup(run);
+            run.joining = { 1 };
+            run.joinSeconds = 1; run.joinStreamed = streamed;
+            RT_CHECK(peakOf(alone) > 0.05f && playGroup(run) == alone,
+                     std::string(streamed ? "streamed" : "preloaded") + " at " + std::to_string(tempo) + ": the song isn't the same");
+        }
+    endScenario();
+}
+
+/// The song is over once it has been read to its end, so stems that join later must not
+/// repeat its last samples. They did when its last block went past the end.
+void joinAfterTheEnd(Fixture& fx, const std::vector<TransportSource*>& all, int seconds)
+{
+    for (const int past : { 0, 1, 2, 3, 4, 100 })   // samples of the last block behind the end
+    {
+        const int from = seconds * 48000 - 20 * fx.blockSize() + past;
+        fx.engine().seekSources(all.data(), 1, (from + 0.5) / 48000.0, true);
+        int heard = 0, blocks = 0;
+        for (; ! all[0]->isReadToTheEnd() && blocks < 40; ++blocks) { fx.pumpWarm(1); heard += fx.lastOutputPeak() > 0.0f; }
+        const auto what = "with " + std::to_string(past) + " samples behind the end ";
+        RT_CHECK(all[0]->isReadToTheEnd() && heard == blocks, what + "the song isn't heard to its end");
+        RT_CHECK(fx.engine().joinStems(all[0], all.data() + 1, (int) all.size() - 1, true, false), what + "the stems didn't join");
+        float peak = 0.0f;
+        for (int i = 0; i < 3; ++i) { fx.pumpWarm(1); peak = std::max(peak, fx.lastOutputPeak()); }
+        RT_CHECK(juce::exactlyEqual(peak, 0.0f), what + "the stems repeat the last samples of the song");
+    }
+    fx.engine().seekSources(all.data(), (int) all.size(), 0.0, false);
+}
+
+/// The same while blocks run: song and stems add up to silence once they have joined.
+void scenarioStemsJoinBetweenTwoBlocks()
+{
+    beginScenario("RtStemsJoinBetweenTwoBlocks");
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); endScenario(); return; }
+    const auto sources = sourcesWithOppositeSigns(fx, 8, 4);
+    if (sources.empty()) { endScenario(); return; }
+    std::vector<TransportSource*> all;
+    for (const auto& s : sources) { all.push_back(s.get()); fx.engine().setSourceStemGrouped(s.get(), true); }
+    joinAfterTheEnd(fx, all, 4);
+    warmUpAndArm(fx);
+
+    std::atomic<bool> run{ true };
+    std::atomic<int>  joins{ 0 }, silentBlocks{ 0 };   // joins is odd while the stems play with the song
+    std::atomic<int>  moves{ 0 };                      // seeks and joins so far
+    std::thread control([&]
+    {
+        while (run.load())
+        {
+            fx.engine().seekSources(all.data(), 1, 0.01 * (joins.load() % 100), true);
+            moves.fetch_add(1);
+            // Once so late that the song would be over without the limit below.
+            if (joins.load() == 200) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            RT_CHECK(fx.engine().joinStems(all[0], all.data() + 1, (int) all.size() - 1, true, false), "the stems didn't join");
+            silentBlocks.store(0);
+            joins.fetch_add(1);
+            moves.fetch_add(1);
+            while (run.load() && silentBlocks.load() < 3) std::this_thread::yield();
+            joins.fetch_add(1);
+            for (size_t i = 1; i < all.size(); ++i) all[i]->seekSeconds(3.0);
+        }
+    });
+    // These blocks take no time. On a busy PC the control thread may stand still for longer
+    // than the song lasts, and the stems would join after its end. So the blocks wait for it.
+    constexpr int kBlocksPerMove = 90;   // 0.48 s
+    int blocks = 0, apart = 0, loud = 0, ended = 0, move = 0, sinceMove = 0;
+    const Gathered g = gatherEvidence([&]
+    {
+        for (int i = 0; i < 64; ++i, ++blocks)
+        {
+            while (sinceMove >= kBlocksPerMove && moves.load() == move) std::this_thread::yield();
+            if (moves.load() != move) { move = moves.load(); sinceMove = 0; }
+            ++sinceMove;
+            const int before = joins.load();
+            fx.pumpArmed(1);
+            ended += all[0]->isReadToTheEnd();
+            const bool heard = fx.lastOutputPeak() > 0.0f;
+            if (before % 2 == 0) { loud += heard; continue; }
+            if (joins.load() == before) apart += heard;
+            silentBlocks.fetch_add(1);
+        }
+    }, [&] { return joins.load() >= 4000; });
+    dcrt::disarm();
+    run.store(false);
+    control.join();
+
+    note(std::to_string(joins.load() / 2) + " joins over " + std::to_string(blocks) + " blocks, " + std::to_string(loud) + " loud");
+    RT_CHECK(joins.load() >= 200, "too few joins landed" + g.why());
+    RT_CHECK(loud > 0, "the song is never heard alone, so silence proves nothing");
+    RT_CHECK(ended == 0, "the song ended before the stems joined");
+    RT_CHECK(apart == 0, std::to_string(apart) + " blocks had stems beside the song");
+    RT_CHECK(dcrt::allocCount() == 0, "a join made the callback allocate");
+    endScenario();
+}
+
 void scenarioSeekSlowedStems()     { seekWhileSlowed("RtSeekOfAllSlowedStemsStartsThemWithTheSong", true); }
 void scenarioSeekSomeSlowedStems() { seekWhileSlowed("RtSeekOfSomeSlowedStemsStartsThemWithTheSong", false); }
 
@@ -16129,7 +16612,7 @@ void scenarioChartGainAboveUnity()
         Fixture fx;
         if (! fx.ok()) { fail("engine did not start: " + fx.error()); return samples; }
         auto& engine = fx.engine();
-        engine.setMonitorGain(0.45f);
+        engine.setMonitorGain(0.3f);
         engine.setMasterLimiter(true, -0.3f, 80.0f);
         if (distorted)
             RT_CHECK(engine.dspAddNode(0, "distortion") >= 0, "could not set up distortion");
@@ -16197,10 +16680,12 @@ void scenarioChartGainAboveUnity()
                 RT_CHECK(std::abs(ratio - gain) < 0.002, name + " boost did not scale linearly");
                 RT_CHECK(boosted[0].size() == unity[0].size(), name + " did not render every block");
                 float error = 0.0f;
-                for (size_t ch = 0; ch < unity.size(); ++ch)
-                    for (size_t i = 0; i < boosted[ch].size(); ++i)
-                        error = std::max(error, std::abs(boosted[ch][i] - gain * unity[ch][i]));
-                RT_CHECK(error < 1.0e-5f, name + " boost changed the normalized chart or live waveform");
+                for (size_t i = 0; i < boosted[1].size(); ++i)
+                {
+                    error = std::max(error, std::abs(boosted[1][i] - gain * unity[1][i]));
+                    error = std::max(error, std::abs((boosted[0][i] - boosted[1][i]) - (unity[0][i] - unity[1][i])));
+                }
+                RT_CHECK(error < 1.0e-5f, name + " boost changed the chart's waveform or the live guitar");
             }
         }
     endScenario();
@@ -16227,22 +16712,19 @@ void scenarioChartGainRampsOnItsSeat()
             if (instrument) engine.setInstrumentGain(gain);
             else RT_CHECK(engine.setChartParams(0, gain, 0.0, DCA_CHART_SOURCE_MIX), "chart gain failed");
         };
-        const auto checkBlock = [&](float from, float to)
+        const auto checkBlock = [&]
         {
             fx.pumpArmed(1);
             const auto& out = device->manualOutputBuffers();
             float error = 0.0f;
             for (size_t i = 0; i < left.size(); ++i)
-            {
-                const float gain = from + (to - from) * (float) i / (float) left.size();
-                error = std::max(error, std::abs((out[0][i] - out[1][i]) - gain * left[i]));
-            }
-            RT_CHECK(error < 2.0e-5f, "live output missed the expected chart-gain ramp");
+                error = std::max(error, std::abs((out[0][i] - out[1][i]) - left[i]));
+            RT_CHECK(error < 2.0e-5f, "the chart gain moved the live guitar");
         };
 
         setGain(2.0f);
         fx.pumpWarm(4);
-        checkBlock(1.0f, 1.0f);
+        checkBlock();
         if (instrument)
         {
             RT_CHECK(engine.attachInstrumentPlugin(&vst), "instrument attach failed");
@@ -16251,29 +16733,29 @@ void scenarioChartGainRampsOnItsSeat()
         else startChartGainSource(engine, source, 0);
         setGain(1.0f);
         warmUpAndArm(fx);
-        checkBlock(1.0f, 1.0f);
+        checkBlock();
         RT_CHECK(device->manualOutputBuffers()[1][0] != 0.0f, "chart did not reach the rig");
         setGain(2.0f);
-        checkBlock(1.0f, 2.0f);
-        checkBlock(2.0f, 2.0f);
+        checkBlock();
+        checkBlock();
         setGain(0.0f);
-        checkBlock(2.0f, 1.0f);
-        checkBlock(1.0f, 1.0f);
+        checkBlock();
+        checkBlock();
         for (float sample : device->manualOutputBuffers()[1])
             RT_CHECK(sample == 0.0f, "muting chart gain left chart sound");
         setGain(0.5f);
-        checkBlock(1.0f, 1.0f);
+        checkBlock();
         setGain(2.0f);
-        checkBlock(1.0f, 2.0f);
-        checkBlock(2.0f, 2.0f);
+        checkBlock();
+        checkBlock();
         if (! instrument)
         {
             source.pause();
-            checkBlock(2.0f, 1.0f);
-            checkBlock(1.0f, 1.0f);
+            checkBlock();
+            checkBlock();
             source.play();
-            checkBlock(1.0f, 2.0f);
-            checkBlock(2.0f, 2.0f);
+            checkBlock();
+            checkBlock();
         }
         dcrt::disarm();
         reportHeap("chart gain ramp");
@@ -16281,8 +16763,8 @@ void scenarioChartGainRampsOnItsSeat()
 
         if (instrument) engine.detachInstrumentPlugin(&vst);
         else RT_CHECK(engine.setChartSourceEnabled(0, false), "chart disable failed");
-        checkBlock(2.0f, 1.0f);
-        checkBlock(1.0f, 1.0f);
+        checkBlock();
+        checkBlock();
 
         // Seat 1 has a generator at 200% and its monitor is muted.
         // Only seat 0's live input should reach the device, at unity.
@@ -16310,6 +16792,443 @@ void scenarioChartGainRampsOnItsSeat()
         RT_CHECK(error < 2.0e-5f, "chart boost reached a seat without chart sound");
         if (instrument) engine.detachInstrumentPlugin(&vst);
     }
+    endScenario();
+}
+
+// ABI v56 (DotCharter #2488): the guitar's level is applied after the rig, so
+// it doesn't change the distortion. A chart sound has a rig and a level of its own.
+namespace guitargain {
+
+using Block = std::array<std::vector<float>, 2>;
+
+struct Setup
+{
+    bool  distorted = false;
+    bool  chart     = false;
+    bool  chartStartsOff = false;
+    float chartGain = 1.0f;
+    float guitar    = 1.0f;     // the live signal's level at the input
+    float gain      = 1.0f;     // the guitar fader
+};
+
+/// The output of `blocks` blocks after a warm-up. `change` runs in front of each block.
+template <class Change>
+Block render(const Setup& setup, int blocks, Change&& change)
+{
+    Block samples;
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); return samples; }
+    auto& engine = fx.engine();
+    engine.setMonitorGain(1.0f);
+    engine.setGuitarGain(setup.gain);
+    if (setup.distorted) RT_CHECK(engine.dspAddNode(0, "distortion") >= 0, "could not set up distortion");
+    TransportSource source(engine);
+    RT_CHECK(engine.setChartParams(0, setup.chartGain, 0.0, DCA_CHART_SOURCE_MIX), "chart gain failed");
+    if (setup.chart) startChartGainSource(engine, source, 0);
+    if (setup.chartStartsOff) RT_CHECK(engine.setChartSourceEnabled(0, false), "chart disable failed");
+    fx.installInputStimulus(0.1f * setup.guitar, 187.5);
+
+    warmUpAndArm(fx);
+    for (int block = 0; block < blocks; ++block)
+    {
+        dcrt::disarm();
+        change(engine, source, block);
+        dcrt::arm();
+        fx.pumpArmed(1);
+        const auto& out = nulldev::manualDevice()->manualOutputBuffers();
+        dcrt::disarm();
+        for (size_t channel = 0; channel < samples.size(); ++channel)
+            samples[channel].insert(samples[channel].end(), out[channel].begin(), out[channel].end());
+    }
+    reportHeap("guitar gain");
+    RT_CHECK(dcrt::allocCount() == 0 && dcrt::freeCount() == 0, "the guitar gain allocated or freed on the callback");
+    return samples;
+}
+
+Block render(const Setup& setup, int blocks = 60)
+{
+    return render(setup, blocks, [](AudioEngine&, TransportSource&, int) {});
+}
+
+float peak(const Block& a)
+{
+    float worst = 0.0f;
+    for (const auto& channel : a) for (float v : channel) worst = std::max(worst, std::abs(v));
+    return worst;
+}
+
+/// The largest sample of a - scale * b.
+float difference(const Block& a, const Block& b, float scale)
+{
+    if (a[0].size() != b[0].size() || a[0].empty()) return 1.0e9f;
+    float worst = 0.0f;
+    for (size_t ch = 0; ch < a.size(); ++ch)
+        for (size_t i = 0; i < a[ch].size(); ++i) worst = std::max(worst, std::abs(a[ch][i] - scale * b[ch][i]));
+    return worst;
+}
+
+} // namespace guitargain
+
+void scenarioGuitarGainIsAfterTheRig()
+{
+    beginScenario("RtGuitarGainIsAfterTheRig");
+    using namespace guitargain;
+    Setup driven; driven.distorted = true;
+    const auto full = render(driven);
+    RT_CHECK(peak(full) > 0.01f, "the driven tone did not reach the output");
+    for (float gain : { 0.25f, 0.5f, 2.0f })
+    {
+        Setup moved = driven; moved.gain = gain;
+        const float off = difference(render(moved), full, gain);
+        note("driven tone at " + std::to_string(gain) + "x: off by " + std::to_string(off));
+        RT_CHECK(off < 1.0e-5f, "the guitar's level changed the waveform of a driven tone");
+    }
+
+    // One fader step is one ramp, and mute and unmute reach exactly 0 and 1.
+    Setup clean;
+    const auto dry = render(clean, 6);
+    const auto steps = render(clean, 6, [](AudioEngine& engine, TransportSource&, int block)
+    { engine.setGuitarGain(block < 1 ? 1.0f : block < 2 ? 0.5f : block < 4 ? 0.0f : 1.0f); });
+    const size_t n = dry[0].size() / 6;
+    const float ends[] = { 1.0f, 1.0f, 0.5f, 0.0f, 0.0f };
+    const float next[] = { 1.0f, 0.5f, 0.0f, 0.0f, 1.0f };
+    for (size_t block = 0; block < 4; ++block)
+        for (size_t i = 0; i < n; ++i)
+        {
+            // Muting also closes the rig's input, one block later. What is heard is only the ramp behind the rig.
+            const float g = ends[block] + (next[block] - ends[block]) * (float) i / (float) n;
+            if (std::abs(steps[0][block * n + i] - g * dry[0][block * n + i]) > 1.0e-5f)
+            { fail("block " + std::to_string(block) + " is not the expected ramp"); break; }
+        }
+    for (size_t i = 5 * n; i < 6 * n; ++i)
+        if (std::abs(steps[0][i] - dry[0][i]) > 1.0e-6f) { fail("the guitar did not come back after the mute"); break; }
+    endScenario();
+}
+
+void scenarioGuitarGainLeavesTheChartSoundAlone()
+{
+    beginScenario("RtGuitarGainLeavesTheChartSoundAlone");
+    using namespace guitargain;
+    for (bool distorted : { false, true })
+    {
+        const std::string rig = distorted ? "driven rig" : "clean rig";
+        Setup alone; alone.distorted = distorted; alone.chart = true; alone.guitar = 0.0f;
+        const auto chart = render(alone);
+        RT_CHECK(peak(chart) > 0.005f, rig + ": the chart sound did not reach the output");
+        for (float gain : { 0.0f, 0.5f, 2.0f })
+        {
+            Setup moved = alone; moved.gain = gain;
+            RT_CHECK(difference(render(moved), chart, 1.0f) == 0.0f, rig + ": the guitar's level changed the chart sound");
+        }
+        Setup muted = alone; muted.guitar = 1.0f; muted.gain = 0.0f;
+        RT_CHECK(difference(render(muted), chart, 1.0f) == 0.0f, rig + ": a muted guitar is heard next to the chart sound");
+    }
+
+    Setup both; both.chart = true;
+    Setup chartOnly = both; chartOnly.guitar = 0.0f;
+    const auto chart = render(chartOnly);
+    const auto full = render(both);
+    both.gain = 0.5f;
+    const auto half = render(both);
+    float off = 0.0f;
+    for (size_t i = 0; i < full[0].size(); ++i)
+        off = std::max(off, std::abs((half[0][i] - chart[0][i]) - 0.5f * (full[0][i] - chart[0][i])));
+    RT_CHECK(off < 1.0e-5f, "the fader does not reach the guitar while the chart sounds");
+
+    // The chart sound starts and stops. The level changes its place then, and a clean guitar must never get
+    // louder than its fader says. The chart itself is silent here.
+    for (float gain : { 0.0f, 0.25f, 0.5f, 2.0f })
+    {
+        Setup guitar; guitar.gain = gain; guitar.chart = true; guitar.chartStartsOff = true; guitar.chartGain = 0.0f;
+        const auto switched = render(guitar, 120, [](AudioEngine& engine, TransportSource&, int block)
+        {
+            if (block == 5) RT_CHECK(engine.setChartSourceEnabled(0, true), "chart enable failed");
+            if (block == 60) RT_CHECK(engine.setChartSourceEnabled(0, false), "chart disable failed");
+        });
+        const float top = peak(switched);
+        note("chart on and off at " + std::to_string(gain) + "x: peak " + std::to_string(top));
+        RT_CHECK(top <= 0.1f * gain + 1.0e-6f, "the guitar got too loud when the chart sound started or stopped");
+        const auto still = render(guitar, 1);
+        for (size_t i = 0, end = switched[0].size() - still[0].size(); i < still[0].size(); ++i)
+            if (std::abs(switched[0][end + i] - still[0][i]) > 1.0e-6f)
+            { fail("the guitar's level did not settle again"); break; }
+    }
+    endScenario();
+}
+
+// A monitor that was set to 0 behind a muted guitar is silent from the first block after the mute.
+void scenarioMutedGuitarFollowsTheMonitor()
+{
+    beginScenario("RtMutedGuitarFollowsTheMonitor");
+    using namespace guitargain;
+    const auto heard = render(Setup{}, 12, [](AudioEngine& engine, TransportSource&, int block)
+    {
+        if (block == 1) engine.setGuitarGain(0.0f);
+        if (block == 4) engine.setMonitorGain(0.0f);
+        if (block == 7) engine.setGuitarGain(1.0f);
+        if (block == 10) engine.setMonitorGain(1.0f);
+    });
+    const size_t n = heard[0].size() / 12;
+    const auto loudest = [&](size_t from, size_t to)
+    { float top = 0.0f; for (size_t i = from * n; i < to * n; ++i) top = std::max(top, std::abs(heard[0][i])); return top; };
+    RT_CHECK(loudest(0, 1) > 0.05f, "the guitar did not reach the output");
+    RT_CHECK(loudest(7, 10) == 0.0f, "the guitar is heard on a silent monitor");
+    RT_CHECK(loudest(11, 12) > 0.05f, "the monitor did not come back");
+    endScenario();
+}
+
+// The guitar is muted and the chart sound stops. Its echoes ring out, but not for longer than 10 seconds.
+void scenarioChartEchoesRingOutBehindAMutedGuitar()
+{
+    beginScenario("RtChartEchoesRingOutBehindAMutedGuitar");
+    using namespace guitargain;
+    const auto play = [](float guitar, float gain, int blocks)
+    {
+        Setup setup; setup.chart = true; setup.guitar = guitar; setup.gain = gain;
+        return render(setup, blocks, [](AudioEngine& engine, TransportSource&, int block)
+        {
+            if (block == 0)
+            {
+                const int delay = engine.dspAddNode(0, "delay");
+                RT_CHECK(delay >= 0, "could not set up the delay");
+                engine.dspSetParam(delay, "feedback", 0.95f);
+                engine.dspSetParam(delay, "mix", 0.5f);
+            }
+            if (block == 60) RT_CHECK(engine.setChartSourceEnabled(0, false), "chart disable failed");
+        });
+    };
+    const auto alone = play(0.0f, 1.0f, 200);
+    const auto muted = play(1.0f, 0.0f, 200);
+    const size_t n = alone[0].size() / 200;
+    float tail = 0.0f;
+    for (size_t i = 100 * n; i < alone[0].size(); ++i) tail = std::max(tail, std::abs(alone[0][i]));
+    note("echoes after the chart sound: " + std::to_string(tail));
+    RT_CHECK(tail > 0.001f, "there are no echoes to compare");
+    RT_CHECK(difference(muted, alone, 1.0f) == 0.0f, "the muted guitar cut the echoes of the chart sound");
+
+    const int blocks = 60 + (int) (11.0 * 48000.0 / (double) n);
+    const auto longer = play(1.0f, 0.0f, blocks);
+    const auto loudest = [&](double from, double to)
+    {
+        float top = 0.0f;
+        for (size_t i = 60 * n + (size_t) (from * 48000.0); i < 60 * n + (size_t) (to * 48000.0); ++i)
+            top = std::max(top, std::abs(longer[0][i]));
+        return top;
+    };
+    RT_CHECK(loudest(7.0, 7.9) > 1.0e-5f, "the echoes ended too early to check the limit");
+    RT_CHECK(loudest(10.5, 10.9) == 0.0f, "the chart's rig is still heard long after the chart sound");
+    endScenario();
+}
+
+// The chart sound's level works behind its rig, in both directions and next to a live guitar (#2703).
+void scenarioChartGainIsAfterTheRig()
+{
+    beginScenario("RtChartGainIsAfterTheRig");
+    using namespace guitargain;
+    Setup chart; chart.distorted = true; chart.chart = true; chart.guitar = 0.0f;
+    const auto sound = render(chart);
+    RT_CHECK(peak(sound) > 0.01f, "the chart sound did not reach the output");
+    Setup live; live.distorted = true;
+    const auto guitar = render(live);
+    for (float gain : { 0.125f, 0.5f, 2.0f })
+    {
+        Setup moved = chart; moved.chartGain = gain;
+        const float off = difference(render(moved), sound, gain);
+        note("chart at " + std::to_string(gain) + "x: off by " + std::to_string(off));
+        RT_CHECK(off < 1.0e-5f, "the chart's level changed its distortion");
+
+        for (float fader : { 0.25f, 1.0f, 2.0f })
+        {
+            Setup both = moved; both.guitar = 1.0f; both.gain = fader;
+            auto sum = render(both);
+            for (size_t ch = 0; ch < sum.size(); ++ch)
+                for (size_t i = 0; i < sum[ch].size(); ++i) sum[ch][i] -= gain * sound[ch][i];
+            RT_CHECK(difference(sum, guitar, fader) < 1.0e-5f, "the two levels change each other's distortion");
+        }
+    }
+    endScenario();
+}
+
+// In front of an amp, the recordings are turned down to the level of a guitar. Without a tone they aren't.
+void scenarioChartSoundDrivesAnAmpLikeAGuitar()
+{
+    beginScenario("RtChartSoundDrivesAnAmpLikeAGuitar");
+    using namespace guitargain;
+    Setup chart; chart.chart = true; chart.guitar = 0.0f;
+    const auto dry = render(chart);
+    // A gain at 0 dB changes nothing, but it is a tone. Its meter shows the level in front of an amp.
+    int node = -1;
+    float heard = 0.0f;
+    const auto amp = render(chart, 60, [&](AudioEngine& engine, TransportSource&, int block)
+    {
+        // The note fades and the meter falls slower, so the meter starts in the middle.
+        if (block == 0) node = engine.dspAddNode(0, "gain");
+        if (block == 30) engine.dspSetMetering(0, true);
+        float in = 0.0f, a = 0.0f, b = 0.0f, c = 0.0f;
+        if (block > 30) RT_CHECK(engine.dspGetNodeMeter(node, in, a, b, c), "could not read the meter");
+        heard = std::max(heard, in);
+    });
+    const auto last = [](const Block& a)
+    { float top = 0.0f; for (size_t i = a[0].size() / 2; i < a[0].size(); ++i) top = std::max(top, std::abs(a[0][i])); return top; };
+    RT_CHECK(last(dry) > 0.005f, "the chart sound did not reach the output");
+    const float front = 20.0f * std::log10(heard / last(dry)), behind = 20.0f * std::log10(last(amp) / last(dry));
+    note("in front of the amp " + std::to_string(front) + " dB, behind it " + std::to_string(behind) + " dB");
+    RT_CHECK(std::abs(front + 10.0f) < 0.3f, "the chart sound is not 10 dB lower in front of an amp");
+    RT_CHECK(std::abs(behind + 6.0f) < 0.05f, "a clean tone does not get 4 dB back behind the amp");
+    endScenario();
+}
+
+// A plugin or the game insert hears the sum of all sounds. The loudest one has its level behind it.
+void scenarioTheLoudestSoundDecidesBehindASharedStage()
+{
+    beginScenario("RtTheLoudestSoundDecidesBehindASharedStage");
+    constexpr float block = 128.0f / 48000.0f;
+    SharedLevel<2> level;   // 0 = guitar, 1 = chart
+    level.start(1.0f);
+    const auto run = [&](float guitar, float chart, bool guitarPlays, bool chartPlays, int blocks)
+    {
+        float behind = 0.0f;
+        for (int i = 0; i < blocks; ++i)
+        {
+            level.heard(0, guitarPlays, block);
+            level.heard(1, chartPlays, block);
+            behind = level.next({ guitar, chart }, block);
+            for (float one : { guitar, chart })
+                RT_CHECK(level.front(one) * behind <= one + 1.0e-6f, "a sound is louder than its fader");
+        }
+        return behind;
+    };
+    // The guitar's fader is at 0 dB, but nobody plays: the chart's fader works behind the stage.
+    for (float chart : { 1.0f, 0.25f, 0.5f, 2.0f })
+    {
+        RT_CHECK(run(1.0f, chart, false, true, 1) == chart, "the chart's fader is in front although it plays alone");
+        RT_CHECK(level.front(chart) == 1.0f, "the chart's fader changes its distortion although it plays alone");
+    }
+    run(1.0f, 0.25f, false, true, 1);
+    RT_CHECK(run(1.0f, 0.25f, true, true, 1) < 0.5f, "the level behind the stage jumped while a sound plays");
+    RT_CHECK(run(1.0f, 0.25f, true, true, 40) == 1.0f && level.front(0.25f) == 0.25f, "the louder guitar doesn't decide");
+    RT_CHECK(run(1.0f, 0.25f, false, true, 1000) == 1.0f, "a short rest already changed the distortion");
+    RT_CHECK(run(1.0f, 0.25f, false, true, 1200) == 0.25f, "a guitar that isn't played still decides");
+    endScenario();
+}
+
+// The second rig follows every edit: nodes, parameters, order, bypass, branches and edit scopes.
+void scenarioChartRigFollowsTheTone()
+{
+    beginScenario("RtChartRigFollowsTheTone");
+    using namespace guitargain;
+    const auto build = [](AudioEngine& engine, int step)
+    {
+        static int drive, eq, gate;
+        if (step == 0)
+        {
+            drive = engine.dspAddNode(0, "distortion");
+            eq = engine.dspAddNode(0, "gain");
+            RT_CHECK(drive >= 0 && eq >= 0, "could not add the modules");
+            engine.dspSetParam(eq, "gainDb", -6.0f);
+        }
+        if (step == 1) RT_CHECK(engine.dspMoveNode(eq, 0), "move failed");
+        if (step == 2)
+        {
+            RT_CHECK(engine.dspBeginEdit(0), "edit failed");
+            gate = engine.dspAddNode(0, "gain");
+            engine.dspSetParam(gate, "gainDb", 3.0f);
+            engine.dspMoveNode(gate, 1);
+            engine.dspSetBypass(eq, true);
+            RT_CHECK(engine.dspCommitEdit(0), "commit failed");
+        }
+        if (step == 3) RT_CHECK(engine.dspRemoveNode(gate), "remove failed");
+    };
+    // The tone is built before the chart sound starts in block 40, or while it plays.
+    const auto play = [&](int firstStep, float chart)
+    {
+        Setup setup; setup.chart = true; setup.chartStartsOff = true; setup.chartGain = chart;
+        setup.guitar = 0.0f; setup.gain = 0.0f;   // a new distortion clicks, also in the guitar's rig
+        return render(setup, 200, [&](AudioEngine& engine, TransportSource&, int block)
+        {
+            const int since = block - firstStep;
+            if (since >= 0 && since < 32 && since % 8 == 0) build(engine, since / 8);
+            if (block == 40) RT_CHECK(engine.setChartSourceEnabled(0, true), "chart enable failed");
+            RT_CHECK(engine.dspNodeCount(0) <= 3, "the second rig is visible");
+        });
+    };
+    const auto during = play(48, 1.0f);
+    RT_CHECK(difference(play(48, 0.5f), during, 0.5f) < 1.0e-5f, "an edit reached only one of the rigs");
+    const auto before = play(0, 1.0f);
+    // The last quarter, when both play the finished tone.
+    float level = 0.0f, off = 0.0f;
+    for (size_t i = during[0].size() * 3 / 4; i < during[0].size(); ++i)
+    {
+        level = std::max(level, std::abs(during[0][i]));
+        off = std::max(off, std::abs(during[0][i] - before[0][i]));
+    }
+    note("the finished tone: peak " + std::to_string(level) + ", off by " + std::to_string(off));
+    RT_CHECK(level > 0.001f, "the chart sound did not reach the output");
+    RT_CHECK(off < 0.01f * level, "a tone from before the chart sound is different in its rig");
+    endScenario();
+}
+
+
+// Detection, the tuner and the recorder read the capture ring. Neither gain may reach it.
+void scenarioGainsNeverReachTheCapture()
+{
+    beginScenario("RtGainsNeverReachTheCapture");
+    std::vector<float> first;
+    for (float input : { 1.0f, 0.0f, 0.3f, 2.0f })
+        for (float guitar : { 1.0f, 0.0f, 0.5f })
+        {
+            Fixture fx;
+            if (! fx.ok()) { fail("engine did not start: " + fx.error()); break; }
+            fx.engine().setInputGain(input);
+            fx.engine().setGuitarGain(guitar);
+            fx.installInputStimulus(0.1f, 187.5);
+            fx.pumpWarm(16);
+            std::vector<float> heard(1024);
+            RT_CHECK(fx.engine().readInputCapture(heard.data(), (int) heard.size()) == (int) heard.size(), "no capture");
+            if (first.empty()) first = heard;
+            RT_CHECK(*std::max_element(heard.begin(), heard.end()) > 0.05f, "the capture is silent");
+            RT_CHECK(heard == first, "a gain changed what detection hears");
+        }
+    endScenario();
+}
+
+// DotCharter #2489: after a pause of the audio, the gain unit starts at its new value. A ramp from the old one
+// would play the start of the sound at the old level.
+void scenarioGainStartsAtTheNewValueAfterAPause()
+{
+    beginScenario("RtGainStartsAtTheNewValueAfterAPause");
+    Fixture fx;
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); endScenario(); return; }
+    auto& engine = fx.engine();
+    engine.setMonitorGain(1.0f);
+    const int gain = engine.dspAddNode(0, "gain");
+    RT_CHECK(gain >= 0, "could not add the gain unit");
+    auto* device = nulldev::manualDevice();
+    for (auto& channel : device->manualInputBuffers()) std::fill(channel.begin(), channel.end(), 0.1f);
+    const auto first = [&] { return device->manualOutputBuffers()[0].front(); };
+    const auto last  = [&] { return device->manualOutputBuffers()[0].back(); };
+
+    engine.dspSetParam(gain, "gainDb", 0.0f);
+    warmUpAndArm(fx);
+    engine.dspSetParam(gain, "gainDb", -20.0f);
+    fx.pumpArmed(1);
+    RT_CHECK(std::abs(first() - 0.1f) < 1.0e-6f, "without a pause the gain has to ramp from the old value");
+    fx.pumpArmed(1);
+    RT_CHECK(std::abs(first() - 0.01f) < 1.0e-6f, "the ramp did not end at the new value");
+
+    engine.dspSetParam(gain, "gainDb", 0.0f);
+    fx.pumpArmed(2);
+    dcrt::disarm();
+    engine.dspSetParam(gain, "gainDb", -20.0f);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    dcrt::arm();
+    fx.pumpArmed(1);
+    dcrt::disarm();
+    note("first sample after the pause " + std::to_string(first()) + ", last " + std::to_string(last()));
+    RT_CHECK(std::abs(first() - 0.01f) < 1.0e-6f && std::abs(last() - 0.01f) < 1.0e-6f,
+             "the first block after the pause started at the old gain");
+    reportHeap("gain after a pause");
+    RT_CHECK(dcrt::allocCount() == 0 && dcrt::freeCount() == 0, "the first block after a pause allocated or freed");
     endScenario();
 }
 
@@ -17011,6 +17930,191 @@ void scenarioPitchChangeMidPlayStemGroup() { scenarioStretcherLatencyMatchesTheH
 void scenarioSpeedChangeMidPlayFaster()    { scenarioStretcherLatencyMatchesTheHeardSong(1.5,  0.0, true,  false, "RtSpeedChangeMidPlayIsAllocationFreeFaster",    0.5,  0.0); }
 void scenarioSpeedAndPitchChangeMidPlay()  { scenarioStretcherLatencyMatchesTheHeardSong(0.5, -2.0, false, false, "RtSpeedAndPitchChangeMidPlayIsAllocationFree",  1.25, 5.0); }
 
+// ABI v58 (DotCharter #2676): a host changes the whole rig through two lanes
+// while the callback runs. Rigs with a split, with one that has no merger, and
+// without one follow each other, so a split is on both sides, on one, and on none.
+void scenarioRigsWithSplitsFade(bool chart, const char* name)
+{
+    beginScenario(name);
+    Fixture fx(48000, 256, 2);
+    if (! fx.ok()) { fail("engine did not start: " + fx.error()); endScenario(); return; }
+    AudioEngine& e = fx.engine();
+    e.setMonitorGain(1.0f);
+    e.setInputGain(1.0f);
+    fx.installInputStimulus(0.25f, 187.5);
+    // The chart sound's rig runs and gets the same edits. Its level is 0, so the checks below hear only the guitar.
+    TransportSource song(e);
+    if (chart)
+    {
+        startChartGainSource(e, song, 0);
+        RT_CHECK(e.setChartParams(0, 0.0f, 0.0, DCA_CHART_SOURCE_MIX), "chart gain failed");
+    }
+
+    std::atomic<int>  blocks{ 0 }, switches{ 0 }, refused{ 0 }, wrongLatency{ 0 };
+    std::atomic<bool> run{ true }, done{ false };
+    const auto check = [&](bool ok) { if (! ok) refused.fetch_add(1); };
+
+    // The rigs are at -6 and -12 dB in turns. One through the other would be at -18 dB.
+    const auto build = [&](int i)
+    {
+        std::vector<int> rig;
+        const auto add = [&](const char* type, int branch = 0)
+        {
+            rig.push_back(e.dspAddNode(0, type, true));
+            check(rig.back() >= 0 && e.dspSetNodeBranch(rig.back(), branch));
+            return rig.back();
+        };
+        const bool split = i % 4 != 3;
+        check(e.dspSetParam(add("gain"), "gainDb", (i & 1) != 0 ? -12.0f : -6.0f));
+        if (split) add("splitter");
+        if (split) add("tapestop", 2); // it is late, so the merger has to delay branch 1
+        check(e.dspSetParam(add("gain", split ? 1 : 0), "gainDb", 0.0f));
+        if (split && i % 4 != 2) add("merger");
+        return rig;
+    };
+    const auto waitBlocks = [&](int n)
+    {
+        const int until = blocks.load() + n;
+        while (blocks.load() < until) std::this_thread::yield();
+    };
+
+    std::vector<int> old = build(0);
+    for (int id : old) check(e.dspSetBypass(id, false));
+    fx.pumpWarm(32);
+
+    std::thread host([&]
+    {
+        for (int i = 1; run.load(); ++i)
+        {
+            const std::vector<int> next = build(i);
+            check(e.dspBeginEdit(0));
+            for (int id : next) check(e.dspSetNodeLane(id, 1) && e.dspSetBypass(id, false));
+            check(e.dspSetLanes(0, dcrig::DspChain::kLanesOld));
+            check(e.dspCommitEdit(0));
+            waitBlocks(8);
+            if (e.dspChainLatency(0) != (i % 4 != 0 ? 2 : 0)) wrongLatency.fetch_add(1);
+            check(e.dspSetLanes(0, dcrig::DspChain::kLanesNew));
+            waitBlocks(4);
+            if (e.dspChainLatency(0) != (i % 4 != 3 ? 2 : 0)) wrongLatency.fetch_add(1);
+            check(e.dspBeginEdit(0));
+            for (int id : old) check(e.dspRemoveNode(id));
+            check(e.dspSetLanes(0, dcrig::DspChain::kLanesClosed));
+            check(e.dspCommitEdit(0));
+            waitBlocks(2);
+            old = next;
+            switches.fetch_add(1);
+        }
+        done.store(true);
+    });
+
+    float quietest = 1.0e9f, loudest = 0.0f;
+    const auto pump = [&]
+    {
+        fx.pumpArmed(1);
+        blocks.fetch_add(1);
+        quietest = std::min(quietest, fx.lastOutputPeak());
+        loudest  = std::max(loudest, fx.lastOutputPeak());
+    };
+    warmUpAndArm(fx);
+    const Gathered g = gatherEvidence(pump, [&] { return switches.load() >= 16; }, 512);
+    dcrt::disarm();
+    run.store(false);
+    while (! done.load()) { fx.pumpWarm(1); blocks.fetch_add(1); }
+    host.join();
+
+    reportHeap("a fade between two rigs");
+    RT_CHECK(dcrt::allocCount() == 0 && dcrt::freeCount() == 0,
+             "changing the rig caused " + std::to_string(dcrt::allocCount()) + " callback allocation(s) and "
+                 + std::to_string(dcrt::freeCount()) + " free(s)");
+    RT_CHECK(switches.load() >= 16, "only " + std::to_string(switches.load()) + " rigs were changed" + g.why());
+    RT_CHECK(refused.load() == 0, std::to_string(refused.load()) + " call(s) were refused");
+    RT_CHECK(wrongLatency.load() == 0, "the latency wasn't the one of the rig that is heard");
+    RT_CHECK(e.dspNodeCount(0) == (int) old.size(), "nodes of an old rig stayed in the engine");
+    // Not vacuous: both levels were heard, and nothing below the quieter or above the louder rig.
+    RT_CHECK(quietest > 0.055f && quietest < 0.07f && loudest > 0.115f && loudest < 0.135f,
+             "the blocks went from " + std::to_string(quietest) + " to " + std::to_string(loudest)
+                 + ", expected 0.063 to 0.125");
+    note(std::to_string(switches.load()) + " rigs, blocks from " + std::to_string(quietest) + " to "
+         + std::to_string(loudest));
+    endScenario();
+}
+
+void scenarioRigsWithSplitsFade() { scenarioRigsWithSplitsFade(false, "RtRigsWithSplitsFadeWithoutAGap"); }
+void scenarioBothRigsFade()       { scenarioRigsWithSplitsFade(true, "RtBothRigsFadeWithoutAllocating"); }
+
+// A tone switch through the two lanes while the chart sound plays in a rig of its own (#2703).
+void scenarioChartRigFadesWithTheTone()
+{
+    beginScenario("RtChartRigFadesWithTheTone");
+    using namespace guitargain;
+    // Without the switch, the tone stays at -6 dB. With it, it goes to -12 dB.
+    // The chart sound starts before the switch, while the lanes are open, or during the fade.
+    const auto play = [](bool switches, int chartFrom)
+    {
+        Setup setup; setup.chart = true; setup.chartStartsOff = true; setup.guitar = 0.0f;
+        int old = -1, next = -1;
+        return render(setup, 60, [&, old, next](AudioEngine& e, TransportSource&, int block) mutable
+        {
+            if (block == 0)
+            {
+                // A note that began before the chart sound was switched on isn't heard, so there is a new one every 50 ms.
+                std::vector<dca_chart_note> notes(56);
+                for (size_t i = 0; i < notes.size(); ++i)
+                {
+                    auto& n = notes[i];
+                    n = {};
+                    n.start_seconds = 0.05 * (double) (i + 1);
+                    n.sustain_seconds = 0.045;
+                    n.release_seconds = n.start_seconds + n.sustain_seconds;
+                    n.pitch = 57; n.velocity = 1.0f; n.string_index = 2; n.fret = 3;
+                    n.slide_to_fret = -1.0f; n.chord_id = -1; n.bend_first = -1;
+                }
+                std::string error;
+                RT_CHECK(e.setChartNotes(0, notes.data(), (int) notes.size(), sizeof(notes[0]), nullptr, 0, error), error);
+                old = e.dspAddNode(0, "gain");
+                RT_CHECK(old >= 0 && e.dspSetParam(old, "gainDb", -6.0f), "could not build the old tone");
+            }
+            if (block == chartFrom) RT_CHECK(e.setChartSourceEnabled(0, true), "chart enable failed");
+            if (! switches) return;
+            if (block == 12)
+            {
+                next = e.dspAddNode(0, "gain", true);
+                RT_CHECK(next >= 0 && e.dspSetParam(next, "gainDb", -12.0f), "could not build the new tone");
+                RT_CHECK(e.dspBeginEdit(0) && e.dspSetNodeLane(next, 1) && e.dspSetBypass(next, false)
+                         && e.dspSetLanes(0, dcrig::DspChain::kLanesOld) && e.dspCommitEdit(0), "could not open the lanes");
+            }
+            if (block == 22) RT_CHECK(e.dspSetLanes(0, dcrig::DspChain::kLanesNew), "could not start the fade");
+            if (block == 40)
+                RT_CHECK(e.dspBeginEdit(0) && e.dspRemoveNode(old) && e.dspSetLanes(0, dcrig::DspChain::kLanesClosed)
+                         && e.dspCommitEdit(0), "could not close the lanes");
+        });
+    };
+    for (int from : { 1, 16, 23 })
+    {
+        const auto still = play(false, from);
+        const auto moved = play(true, from);
+        const size_t n = still[0].size() / 60;
+        const float ratio = std::pow(10.0f, -6.0f / 20.0f);
+        float outside = 0.0f, before = 0.0f, after = 0.0f, level = 0.0f;
+        for (size_t i = 0; i < still[0].size(); ++i)
+        {
+            const float a = still[0][i], b = moved[0][i];
+            const float low = std::min(a, a * ratio), high = std::max(a, a * ratio);
+            outside = std::max(outside, std::max(low - b, b - high));
+            if (i < 22 * n)  before = std::max(before, std::abs(b - a));
+            if (i >= 44 * n) after  = std::max(after, std::abs(b - ratio * a));
+            if (i >= 44 * n) level  = std::max(level, std::abs(a));
+        }
+        note("chart from block " + std::to_string(from) + ": peak " + std::to_string(level) + ", outside the fade by "
+             + std::to_string(outside));
+        RT_CHECK(level > 0.001f, "the chart sound did not reach the output");
+        RT_CHECK(before < 1.0e-5f, "the chart sound changed before the fade");
+        RT_CHECK(outside < 1.0e-5f, "the chart sound has a gap or a jump in the fade");
+        RT_CHECK(after < 1.0e-5f, "the chart sound did not arrive at the new tone");
+    }
+    endScenario();
+}
+
 int main(int argc, char** argv)
 {
     std::string baselinePath, lockSitesPath, only;
@@ -17307,6 +18411,32 @@ int main(int argc, char** argv)
     run("RtSeekOfSomeSlowedStemsStartsThemWithTheSong",         &scenarioSeekSomeSlowedStems);
     run("RtPreloadIsPackedWhilePlaying",                        &scenarioPreloadIsPackedWhilePlaying);
     run("RtPackedStemsSlowedLoopedSoughtAndRestarted",          &scenarioPackedStemsSlowedAndLooped);
+    // DotCharter #2488 (ABI v56: the guitar's level) and #2489, appended last.
+    run("RtGuitarGainIsAfterTheRig",                            &scenarioGuitarGainIsAfterTheRig);
+    run("RtGuitarGainLeavesTheChartSoundAlone",                 &scenarioGuitarGainLeavesTheChartSoundAlone);
+    run("RtGainsNeverReachTheCapture",                          &scenarioGainsNeverReachTheCapture);
+    run("RtGainStartsAtTheNewValueAfterAPause",                 &scenarioGainStartsAtTheNewValueAfterAPause);
+    run("RtMutedGuitarFollowsTheMonitor",                       &scenarioMutedGuitarFollowsTheMonitor);
+    run("RtChartEchoesRingOutBehindAMutedGuitar",               &scenarioChartEchoesRingOutBehindAMutedGuitar);
+    // DotCharter #2487 (the song in the group of its stems), appended last.
+    run("RtSongAndTheSameStemAreTwiceAsLoudAtEverySpeed",       &scenarioSongAndStemAddUpAtEverySpeed);
+    run("RtSongInTheGroupPlaysTheSameBitsAtFullSpeed",          &scenarioGroupedSongAtFullSpeed);
+    run("RtStemsJoinAndLeaveWithoutAGapInTheSlowedSong",        &scenarioStemsComeAndGoAroundASlowedSong);
+    // DotCharter #2657 (stems join where the song has been read to), appended last.
+    run("RtStemsJoinASongWithoutASkipAtEverySpeed",             &scenarioStemsJoinWhereTheSongIsRead);
+    run("RtStemsJoinBetweenTwoBlocks",                          &scenarioStemsJoinBetweenTwoBlocks);
+    run("RtStreamedStemsJoinOnceTheyHaveReadAhead",             &scenarioStreamedStemsJoinOnceTheyAreRead);
+    run("RtStemsWithAnotherSampleRateJoinTheSong",              &scenarioStemsOfAnotherRateJoin);
+    run("RtAStemThatHasEndedJoinsAsSilence",                    &scenarioShortStemJoinsLater);
+    // DotCharter #2676 (ABI v58: a fade between two rigs), appended last.
+    run("RtRigsWithSplitsFadeWithoutAGap",                      &scenarioRigsWithSplitsFade);
+    // DotCharter #2703, appended last.
+    run("RtChartGainIsAfterTheRig", &scenarioChartGainIsAfterTheRig);
+    run("RtChartRigFollowsTheTone", &scenarioChartRigFollowsTheTone);
+    run("RtChartSoundDrivesAnAmpLikeAGuitar", &scenarioChartSoundDrivesAnAmpLikeAGuitar);
+    run("RtTheLoudestSoundDecidesBehindASharedStage", &scenarioTheLoudestSoundDecidesBehindASharedStage);
+    run("RtBothRigsFadeWithoutAllocating", &scenarioBothRigsFade);
+    run("RtChartRigFadesWithTheTone", &scenarioChartRigFadesWithTheTone);
 
     // --- meta: the run-list ORDER -----------------------------------------
     // Runs under `--only` as well, unlike the two meta-assertions below: it

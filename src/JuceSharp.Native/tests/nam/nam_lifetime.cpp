@@ -668,6 +668,51 @@ int theRateConversionNeverRunsDry(const std::string& good)
 }
 
 /// A quick series, with a damaged file in between, ends with the last capture.
+/// DotCharter #2489. The first sample after a pause must be at the new level: `paused` renders a loud
+/// module that was turned down in a pause, `settled` the same one turned down several blocks earlier.
+int aPauseEndsAtTheNewLevel(const std::string& capture)
+{
+    for (const char* knob : { "outputDb", "inputDb", "gain", "master" })
+    {
+        const bool face = std::string(knob) == "gain" || std::string(knob) == "master";
+        const auto run = [&](bool pause)
+        {
+            auto module = dcrig::createNamAmpModule();
+            module->prepare(48000, 256, 1);
+            module->setStringParam("modelPath", capture.c_str());
+            for (int i = 0; i < 6000 && ! loaded(*module); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            // The capture hears silence until the pause, so its memory is the same in both runs.
+            std::vector<float> block(256);
+            float* channels[] = { block.data() };
+            const auto play = [&](float level)
+            {
+                std::fill(block.begin(), block.end(), level);
+                inCallback = true;
+                module->process(channels, 1, 256);
+                inCallback = false;
+            };
+            play(0.0f);
+            module->setParam(knob, face ? 0.2f : -24.0f);
+            if (pause) module->startAtTargets();
+            else for (int i = 0; i < 100; ++i) play(0.0f);
+            play(0.2f);
+            return block;
+        };
+        // Silence moves a recurrent capture a little, so the comparison allows for that.
+        const auto paused = run(true), settled = run(false);
+        float worst = 0.0f, loudest = 0.0f;
+        for (size_t i = 0; i < paused.size(); ++i)
+        {
+            worst = std::max(worst, std::abs(paused[i] - settled[i]));
+            loudest = std::max(loudest, std::abs(settled[i]));
+        }
+        std::printf("after a pause, %s: off by %g of %g\n", knob, worst, loudest);
+        if (loudest == 0.0f || worst > 0.1f * loudest || callbackHeapCalls != 0)
+        { std::fprintf(stderr, "after a pause, %s starts at the old level\n", knob); return 1; }
+    }
+    return 0;
+}
+
 int aQuickSeriesEndsWithTheLastCapture(const std::string& a, const std::string& b)
 {
     const TempFile damaged("series.nam", "{\"architecture\": \"LSTM\", ");
@@ -744,6 +789,7 @@ int main(int argc, char** argv)
         if (switchingHasNoDrySoundAndNoClick(first, second, rate) != 0
             || aSwitchHasNoGap(first, second, rate) != 0) return 1;
     if (theRateConversionNeverRunsDry(first) != 0) return 1;
+    if (aPauseEndsAtTheNewLevel(first) != 0) return 1;
     if (aQuickSeriesEndsWithTheLastCapture(first, second) != 0) return 1;
 
     if (aQueueDestroyedUnderAReaderLeaksRatherThanFrees() != 0) return 1;
@@ -759,6 +805,7 @@ int main(int argc, char** argv)
     std::puts("PASS: switching captures has no dry sound, no click and no heap use in the callback");
     std::puts("PASS: a switch has no gap, and both captures sound as if they were alone");
     std::puts("PASS: the rate conversion never runs dry");
+    std::puts("PASS: after a pause the capture starts at its new level");
     std::puts("PASS: a quick series of switches ends with the last capture");
     std::puts("PASS: a retirement queue destroyed under a reader leaks instead of freeing");
     std::puts("PASS: the queue re-raises its overflow flag per retire (its doc says otherwise)");

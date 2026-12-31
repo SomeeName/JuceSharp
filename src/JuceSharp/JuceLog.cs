@@ -45,6 +45,10 @@ public enum JuceAudioStatus
     /// <see cref="JuceAudioException"/>, because a user's Cancel must not read to a consumer as a
     /// reason to fall through to the next backend.</summary>
     Cancelled      = 6,
+    /// <summary>The device doesn't run at the sample rate that was asked for.</summary>
+    SampleRate     = 7,
+    /// <summary>What was asked for by name or id isn't there, and nothing else was used instead.</summary>
+    NotFound       = 8,
     /// <summary>An unexpected native failure that maps to none of the above; treat as a bug.</summary>
     Internal       = 99,
 }

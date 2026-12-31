@@ -173,9 +173,9 @@ public sealed partial class JuceAudioEngine
         if (h == nint.Zero) return false;
         try
         {
-            var raw = new NativeMethods.DcaChartSourceStatus
+            var raw = new DcaChartSourceStatus
             {
-                StructBytes = Unsafe.SizeOf<NativeMethods.DcaChartSourceStatus>(),
+                StructBytes = Unsafe.SizeOf<DcaChartSourceStatus>(),
             };
             if (NativeMethods.EngineChartSourceGetStatusForPlayer(h, player, ref raw) != NativeMethods.DcaStatus.Ok)
                 return false;

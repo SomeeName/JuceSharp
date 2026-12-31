@@ -5,6 +5,7 @@
 #include "Utf8Truncate.h"
 #include "RubberBandAudioSource.h"
 #include "PanningAudioSource.h"
+#include "StemGroupBus.h"
 #include "PreloadDecode.h"
 #include "wem/WemAudioFormat.h"
 #include "DeviceRateWav.h"
@@ -43,40 +44,6 @@ void AudioEngine::engineLog(int level, const juce::String& message) noexcept
         try { sink(level, message.toRawUTF8()); } catch (...) {}
     }
 }
-
-
-/// Minimal PositionableAudioSource adapter around a MixerAudioSource so
-/// we can wrap it in a RubberBandAudioSource (which requires a positionable
-/// inner). The stem group has no canonical timeline of its own — every
-/// contained TransportSource drives its own AudioTransportSource — so all
-/// positionable methods are degenerate.
-class StemPositionableSource : public juce::PositionableAudioSource
-{
-public:
-    explicit StemPositionableSource(juce::MixerAudioSource* inner) : inner_(inner) {}
-
-    void prepareToPlay(int blockSize, double sampleRate) override
-    {
-        if (inner_ != nullptr) inner_->prepareToPlay(blockSize, sampleRate);
-    }
-    void releaseResources() override
-    {
-        if (inner_ != nullptr) inner_->releaseResources();
-    }
-    void getNextAudioBlock(const juce::AudioSourceChannelInfo& info) override
-    {
-        if (inner_ != nullptr) inner_->getNextAudioBlock(info);
-        else if (info.buffer != nullptr) info.clearActiveBufferRegion();
-    }
-    void        setNextReadPosition(juce::int64) override {}
-    juce::int64 getNextReadPosition()    const override { return 0; }
-    juce::int64 getTotalLength()         const override { return std::numeric_limits<juce::int64>::max(); }
-    bool        isLooping()              const override { return false; }
-    void        setLooping(bool) override {}
-
-private:
-    juce::MixerAudioSource* inner_;
-};
 
 
 namespace {
@@ -571,7 +538,6 @@ void AudioEngine::prepareMasterBus(juce::AudioIODevice* device)
     // write here: prepareMasterBus runs from audioDeviceAboutToStart, with no
     // callback in flight.
     masterGainCurrent_ = masterGain_.load(std::memory_order_relaxed);
-    chartMonitorBoostCurrent_.fill(1.0f);
     {
         const float mon = monitorGain_.load(std::memory_order_relaxed);
         for (int p = 0; p < kMaxPlayers; ++p)
@@ -579,6 +545,9 @@ void AudioEngine::prepareMasterBus(juce::AudioIODevice* device)
             monitorGainCurrent_[(size_t) p] =
                 mon * playerMonitorGain_[(size_t) p].load(std::memory_order_relaxed);
             inputGainCurrent_[(size_t) p] = inputGain_.load(std::memory_order_relaxed);
+            // No chart sound plays yet, so the guitar's level is behind the rig.
+            guitarLevel_[(size_t) p].start(guitarGain_.load(std::memory_order_relaxed));
+            seatLevels_[(size_t) p].start(guitarGain_.load(std::memory_order_relaxed));
         }
     }
     instrumentGainCurrent_ = instrumentGain_.load(std::memory_order_relaxed);
@@ -692,6 +661,7 @@ void AudioEngine::prepareMasterBus(juce::AudioIODevice* device)
     // ABI v28: one work buffer per player rig. Every seat is pre-sized here,
     // whether or not it is currently live — playerCount_ can be raised from the
     // message thread at any moment and the callback must never allocate.
+    for (auto& cb : chartRigBuffer_) cb.setSize(kChainChannels, prepSize, false, true, true);
     for (auto& cb : chainBuffer_)
         if (cb.getNumChannels() < prepCh || cb.getNumSamples() < prepSize)
             cb.setSize(juce::jmax(prepCh, cb.getNumChannels()),
@@ -715,6 +685,7 @@ void AudioEngine::prepareMasterBus(juce::AudioIODevice* device)
     // (the re-prepare above also moved each chain's edit generation, which
     // would wake it anyway; this makes it true before the first callback).
     for (auto& idle : rigIdle_) idle.reset();
+    rigLastRun_.fill({});
 
     // juce::MidiBuffer keeps a std::vector<uint8_t> internally; ensureSize
     // grows it without freeing, so subsequent addEvent() calls on the audio
@@ -1901,16 +1872,16 @@ void AudioEngine::removeSource(TransportSource* s)
 {
     if (s == nullptr) return;
     // If the source is currently routed through the stem-group bus its
-    // panner is owned by stemSubMixer_, NOT by mixer_. Un-group first so
+    // panner is owned by stemBus_, NOT by mixer_. Un-group first so
     // that no one keeps a raw pointer to the about-to-be-freed panner.
-    // (Audio thread reads stemSubMixer_ each block; failing to detach here
+    // (Audio thread reads stemBus_ each block; failing to detach here
     // is a use-after-free that crashes with 0xC0000005 the moment the
     // source destructor frees panner_.)
     {
         std::lock_guard<std::mutex> stemLock(stemGroupMutex_);
         if (stemSources_.count(s) > 0)
         {
-            stemSubMixer_->removeInputSource(s->sourceForMixer());
+            stemBus_->remove(s->sourceForMixer());
             s->setStretcherBypass(false);
             stemSources_.erase(s);
             if (stemSources_.empty())
@@ -1924,8 +1895,7 @@ void AudioEngine::removeSource(TransportSource* s)
                 stemGroupStretcher_.reset();
                 stemGroupReadAhead_.store(0, std::memory_order_release);
                 stemGroupLatency_.store(0, std::memory_order_release);
-                stemPositionable_.reset();
-                stemSubMixer_.reset();
+                stemBus_.reset();
             }
             // The source was NOT in mixer_ while grouped — nothing else
             // to remove there. Mark it un-attached and return.
@@ -1957,45 +1927,44 @@ void AudioEngine::setSourceStemGrouped(TransportSource* s, bool grouped)
     if (grouped)
     {
         // Lazily create the shared mixer + stretcher on first use.
-        if (! stemSubMixer_)
+        if (! stemBus_)
         {
-            stemSubMixer_      = std::make_unique<juce::MixerAudioSource>();
-            stemPositionable_  = std::make_unique<StemPositionableSource>(stemSubMixer_.get());
-            stemGroupStretcher_ = std::make_unique<RubberBandAudioSource>(
-                stemPositionable_.get(), false, 2, &stretchQualityFlag());
+            stemBus_ = std::make_unique<StemGroupBus>(songClockSource_);
+            // Always the finer one (R3), whatever setStretchFaster says: that is for
+            // engines with one stretcher per source, and the group has only this one.
+            stemGroupStretcher_ = std::make_unique<RubberBandAudioSource>(stemBus_.get(), false, 2);
             stemGroupStretcher_->setSeekGate(seekGate_);
             stemGroupStretcher_->setBaseRatio(1.0);
             stemGroupStretcher_->setTempoFactor (stemGroupTempo_.load(std::memory_order_relaxed));
             stemGroupStretcher_->setPitchSemitones(stemGroupPitch_.load(std::memory_order_relaxed));
-
-            const int    blk = deviceBlock_ > 0 ? deviceBlock_ : 512;
-            const double sr  = deviceSr_    > 0 ? deviceSr_    : 44100.0;
-            stemGroupStretcher_->prepareToPlay(blk, sr);
             // Its read-ahead also lands in stemGroupReadAhead_, which a grouped
             // source's audible position (and the song clock) reads lock-free,
             // and its latency in stemGroupLatency_ (ABI v54).
             stemGroupStretcher_->setReadAheadMirror(&stemGroupReadAhead_, &stemGroupLatency_);
 
+            // This also prepares it, or the start of the device does. Not here as well:
+            // each time builds a stretcher.
             std::lock_guard<std::mutex> srcLock(sourcesMutex_);
             mixer_.addInputSource(stemGroupStretcher_.get(), false);
         }
 
         // Move the source: bypass its own stretcher and re-route its panner
-        // output from the main mixer into the stem sub-mixer.
+        // output from the main mixer into the group. Bypassed first, so that
+        // the group doesn't build a stretcher for it again.
         {
             std::lock_guard<std::mutex> srcLock(sourcesMutex_);
             if (sources_.count(s) > 0)
                 mixer_.removeInputSource(s->sourceForMixer());
         }
         s->setStretcherBypass(true);
-        stemSubMixer_->addInputSource(s->sourceForMixer(), false);
+        stemBus_->add(s->sourceForMixer(), s);
         stemSources_.insert(s);
     }
     else
     {
-        // Un-group: pull out of the stem sub-mixer, restore stretcher,
+        // Un-group: pull out of the group, restore stretcher,
         // re-attach to the main mixer.
-        stemSubMixer_->removeInputSource(s->sourceForMixer());
+        stemBus_->remove(s->sourceForMixer());
         s->setStretcherBypass(false);
         stemSources_.erase(s);
         {
@@ -2017,8 +1986,7 @@ void AudioEngine::setSourceStemGrouped(TransportSource* s, bool grouped)
             stemGroupStretcher_.reset();
             stemGroupReadAhead_.store(0, std::memory_order_release);
             stemGroupLatency_.store(0, std::memory_order_release);
-            stemPositionable_.reset();
-            stemSubMixer_.reset();
+            stemBus_.reset();
         }
     }
 }
@@ -2066,6 +2034,55 @@ void AudioEngine::seekSources(TransportSource* const* sources, int count, double
     }
     if (grouped && stemGroupStretcher_) stemGroupStretcher_->resetStretcher();
     seekGate_.open();
+}
+
+bool AudioEngine::joinStems(TransportSource* song, TransportSource* const* stems, int count, bool play, bool muteSong)
+{
+    const std::lock_guard<std::mutex> groupLock(stemGroupMutex_);
+    const auto grouped = [&](TransportSource* s) { return stemSources_.count(s) > 0; };
+    if (! grouped(song) || ! std::all_of(stems, stems + count, grouped)) return false;
+
+    // A block that began before the last seek ended may still leave the song out, and
+    // the stems would play it without the song.
+    seekGate_.nextTicket();
+
+    if (play && ! song->isReadToTheEnd()) song->play();
+    stemBus_->join([&](const TransportSource* s) { return std::find(stems, stems + count, s) != stems + count; },
+                   [&] { for (int i = 0; i < count; ++i) stems[i]->placeAt(*song, play); },
+                   [&] { if (muteSong) song->setVolume(0.0f); },
+                   muteSong);
+    return true;
+}
+
+bool AudioEngine::bufferStems(const TransportSource* song, TransportSource* const* stems, int count, int timeoutMs, bool& ready)
+{
+    std::vector<TransportSource*> streamed;
+    {
+        const std::lock_guard<std::mutex> groupLock(stemGroupMutex_);
+        const auto grouped = [&](const TransportSource* s) { return stemSources_.count(const_cast<TransportSource*>(s)) > 0; };
+        if (! grouped(song) || ! std::all_of(stems, stems + count, grouped)) return false;
+        std::copy_if(stems, stems + count, std::back_inserter(streamed), [](const TransportSource* s) { return s->readsAheadFirst(); });
+    }
+    ready = true;
+    const auto giveUpAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeoutMs));
+    while (! streamed.empty())
+    {
+        // Again to where the song is by now. A move by a little keeps what they have read.
+        // Under the lock, so that no device start prepares them meanwhile.
+        {
+            const std::lock_guard<std::mutex> groupLock(stemGroupMutex_);
+            for (auto* s : streamed) s->placeAt(*song, false);
+        }
+        ready = std::all_of(streamed.begin(), streamed.end(), [](TransportSource* s) { return s->waitForReadAhead(0); });
+        if (ready) break;
+        for (auto* s : streamed)
+        {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(giveUpAt - std::chrono::steady_clock::now()).count();
+            if (left <= 0) return true;
+            s->waitForReadAhead((int) left);
+        }
+    }
+    return true;
 }
 
 int AudioEngine::stemGroupReadAheadSamples() const noexcept
@@ -2161,6 +2178,22 @@ int AudioEngine::enumerateHostTypes(char* typeNames, int capacityEntries)
 // --- TransportSource ------------------------------------------------------
 
 TransportSource::TransportSource(AudioEngine& engine) : engine_(engine) {}
+
+bool AudioEngine::stemGroupUsesFinerForTest() const noexcept
+{
+    return stemGroupStretcher_ != nullptr && stemGroupStretcher_->holdsStretcherForTest()
+        && ! stemGroupStretcher_->preparedWithFasterEngineForTest();
+}
+
+int AudioEngine::stemGroupBuildsForTest() const noexcept
+{
+    return stemGroupStretcher_ != nullptr ? stemGroupStretcher_->buildsForTest() : 0;
+}
+
+bool TransportSource::holdsStretcherForTest() const noexcept
+{
+    return stretcher_ != nullptr && stretcher_->holdsStretcherForTest();
+}
 
 bool TransportSource::stretcherUsedFasterForTest() const noexcept
 {
@@ -2562,33 +2595,25 @@ void convertFileForDevice(const juce::File& src, const juce::File& dst,
     out.step   = held->step();
 }
 
+/// What a streamed file is read ahead, in its own frames.
+static constexpr int kReadAheadFrames = 32768;
+
 // STREAMING sources and the device rate (JuceSharp #33). AudioTransportSource
-// would wrap the reader in a BufferingAudioSource and correct the rate with
-// juce::ResamplingAudioSource -- linear, dull upward, aliasing downward. So the
-// read-ahead is built HERE, with exactly the parameters the transport used
-// (32768 frames, the engine's read-ahead thread, two channels), the polyphase
-// stage (PolyphaseStreamSource.h) goes on top at the device rate, and the
-// transport is told that rate: its own resampler then sits at ratio 1.0, the
-// same bit-exact passthrough the converted preload gets. Load thread.
-bool TransportSource::tryWireStreamingResampler(juce::PositionableAudioSource& input)
+// would correct the rate with juce::ResamplingAudioSource -- linear, dull upward,
+// aliasing downward. So the polyphase stage (PolyphaseStreamSource.h) goes on top
+// of the read-ahead at the device rate, and the transport is told that rate: its
+// own resampler then sits at ratio 1.0, the same bit-exact passthrough the
+// converted preload gets. Load thread.
+bool TransportSource::tryWireStreamingResampler()
 {
     const double devRate  = engine_.currentSampleRate();
     const double fileRate = fileSampleRate_;
     if (! (devRate > 0.0) || ! (fileRate > 0.0) || devRate == fileRate) return false;
 
-    try
-    {
-        streamBuffer_ = std::make_unique<juce::BufferingAudioSource>(
-            &input, engine_.readAheadThread(), /*deleteSourceWhenDeleted*/ false,
-            /*numberOfSamplesToBuffer*/ 32768, /*numberOfChannels*/ 2);
-    }
-    catch (const std::bad_alloc&) { streamBuffer_.reset(); return false; }
-
     streamResampler_ = dcload::PolyphaseStreamSource::create(*streamBuffer_, fileRate, devRate,
                                                             /*channels*/ 2, &resampleReport_);
     if (streamResampler_ == nullptr)
     {
-        streamBuffer_.reset();
         resampleReport_ = dcload::ResampleReport{};
         return false;
     }
@@ -2637,13 +2662,13 @@ bool TransportSource::wireReaderToTransport(bool requirePreload, const preload::
                 *readerSource_, (float) ((double) storedStep_ * 32768.0));
     }
 
-    transport_ = std::make_unique<juce::AudioTransportSource>();
+    transport_ = std::make_unique<SongTransport>();
     // Let JUCE's transport handle file->device SR conversion; Rubber Band only
     // does user-driven tempo/pitch shifting on the already-device-rate stream.
     //
-    // readAheadBufferSize 0 + no background thread is what makes the preloaded
-    // path lock-free: AudioTransportSource only wraps the source in a
-    // BufferingAudioSource when readAheadSize > 0.
+    // Without a BufferingAudioSource the preloaded path is lock-free. A streamed
+    // file gets one here and not from the transport, which would hide whether
+    // enough has been read (waitForReadAhead).
     if (preloaded)
         // playbackSampleRate_, NOT fileSampleRate_: the buffer may already have
         // been converted to the device rate offline, in which case telling the
@@ -2658,17 +2683,20 @@ bool TransportSource::wireReaderToTransport(bool requirePreload, const preload::
         auto* streamIn = storedStepGain_ != nullptr
             ? storedStepGain_.get()
             : static_cast<juce::PositionableAudioSource*>(readerSource_.get());
-        if (tryWireStreamingResampler(*streamIn))
+        streamBuffer_ = std::make_unique<juce::BufferingAudioSource>(
+            streamIn, engine_.readAheadThread(), /*deleteSourceWhenDeleted*/ false,
+            /*numberOfSamplesToBuffer*/ kReadAheadFrames, /*numberOfChannels*/ 2);
+        if (tryWireStreamingResampler())
             // Already at the device rate: the transport's resampler is a
-            // passthrough, and its read-ahead is the one built above.
+            // passthrough.
             transport_->setSource(streamResampler_.get(),
                                   /*readAheadBufferSize*/ 0,
                                   /*backgroundThread*/    nullptr,
                                   /*sourceSampleRateToCorrectFor*/ engine_.currentSampleRate());
         else
-            transport_->setSource(streamIn,
-                                  /*readAheadBufferSize*/ 32768,
-                                  /*backgroundThread*/    &engine_.readAheadThread(),
+            transport_->setSource(streamBuffer_.get(),
+                                  /*readAheadBufferSize*/ 0,
+                                  /*backgroundThread*/    nullptr,
                                   /*sourceSampleRateToCorrectFor*/ fileSampleRate_);
     }
 
@@ -2779,6 +2807,23 @@ bool TransportSource::seekInGroup(double seconds)
     if (transport_) moveOwnTransportTo(seconds);
     seekGeneration_.fetch_add(1, std::memory_order_release);   // after the move, as in seekSeconds
     return stretcherBypassed_.load(std::memory_order_relaxed);
+}
+
+void TransportSource::placeAt(const TransportSource& song, bool play)
+{
+    if (transport_ == nullptr || song.transport_ == nullptr) return;
+    // In samples: a position in seconds can end up one sample early.
+    transport_->setNextReadPosition(song.transport_->nextOutputPosition());
+    seekGeneration_.fetch_add(1, std::memory_order_release);
+    if (play) transport_->start();
+}
+
+bool TransportSource::waitForReadAhead(int timeoutMs)
+{
+    // JUCE never calls an empty file ready.
+    if (streamBuffer_ == nullptr || streamBuffer_->getTotalLength() <= 0) return true;
+    // Half of it, so that the reader can keep ahead once this plays.
+    return streamBuffer_->waitForNextAudioBlockReady({ nullptr, 0, kReadAheadFrames / 2 }, (juce::uint32) timeoutMs);
 }
 
 void TransportSource::moveOwnTransportTo(double seconds)
@@ -4164,7 +4209,6 @@ void AudioEngine::prepareChartSourcesForDevice(double sampleRate, int maxBlock)
             cs.voiceOwned->preparedBlock = headroom;
         }
         cs.scheduler.reset();
-        cs.gainCurrent = 0.0f;
     }
 }
 
@@ -4222,6 +4266,11 @@ bool AudioEngine::setChartSourceEnabled(int player, bool enabled)
     // A voice exists BEFORE the callback can be asked to render one: building
     // it loads the selection's pack (only that one — #50).
     if (enabled && ! syncChartVoice(player, false)) return false;
+    if (enabled)
+    {
+        cs.wantsRig.store(true, std::memory_order_relaxed);
+        wantChartRigs();
+    }
     std::lock_guard<std::mutex> lk(chartMutex_);
     const bool was = cs.enabled.exchange(enabled, std::memory_order_seq_cst);
     if (was != enabled) chartActive_.fetch_add(enabled ? 1 : -1, std::memory_order_relaxed);
@@ -4331,6 +4380,7 @@ bool AudioEngine::setInstrumentRoute(int player) noexcept
 {
     if (player != -1 && ! validPlayer(player)) return false;
     instrumentRouteMask_.store(player < 0 ? 0u : (1u << player), std::memory_order_relaxed);
+    wantChartRigs();
     return true;
 }
 
@@ -4349,6 +4399,7 @@ bool AudioEngine::setInstrumentRouteMask(uint32_t seatMask) noexcept
 {
     if ((seatMask & ~kAllSeatsMask) != 0) return false;
     instrumentRouteMask_.store(seatMask, std::memory_order_relaxed);
+    wantChartRigs();
     return true;
 }
 
@@ -4356,6 +4407,7 @@ bool AudioEngine::setChartRouteMask(int player, uint32_t seatMask) noexcept
 {
     if (! validPlayer(player) || (seatMask & ~kAllSeatsMask) != 0) return false;
     chart_[(size_t) player].routeMask.store(seatMask, std::memory_order_relaxed);
+    wantChartRigs();
     return true;
 }
 
@@ -4381,7 +4433,6 @@ void AudioEngine::quiesceChartSeat(int player) noexcept
     if (fade != nullptr && fade != slot) fade->fadeDone.store(true, std::memory_order_release);
     chartBusy_.store(false, std::memory_order_seq_cst);
     cs.scheduler.reset();
-    cs.gainCurrent   = 0.0f;
     cs.runState      = 0;
     cs.fadeRendering = false;
     cs.runStateShared.store(0, std::memory_order_release);
@@ -4421,10 +4472,10 @@ void AudioEngine::renderSeatGeneratorsRt(int players, int numSamples, uint32_t i
     }
 
     // The routed in-process instrument (rendered before the seat loop): summed
-    // to mono — a DI is mono — at the instrument gain, ramped like the master
-    // leg, ONCE per block whatever the number of seats it enters.
+    // to mono — a DI is mono — ONCE per block whatever the number of seats it
+    // enters. Its gain works behind the rig, see SeatLevels.h.
     instrumentTargetsRt_ = 0;
-    instrumentBoostRt_   = 1.0f;
+    instrumentSoundRt_   = false;
     instrumentShareRt_   = 1.0f;
     if (instrumentMask != 0)
     {
@@ -4443,9 +4494,8 @@ void AudioEngine::renderSeatGeneratorsRt(int players, int numSamples, uint32_t i
             float* scrub[1] = { mono };
             dcdsp::scrubNonFinite(scrub, 1, numSamples);
             const float g = instrumentGain_.load(std::memory_order_relaxed);
-            rampOrScale(mono, numSamples, std::min(instrumentGainCurrent_, 1.0f), std::min(g, 1.0f));
             instrumentGainCurrent_ = g;
-            instrumentBoostRt_     = std::max(1.0f, g);
+            instrumentSoundRt_     = dcrig::blockPeak(scrub, 1, numSamples) > kChartHeard;
             instrumentTargetsRt_   = instrumentMask;
             instrumentShareRt_     = seatShareRt(instrumentMask);
         }
@@ -4453,56 +4503,179 @@ void AudioEngine::renderSeatGeneratorsRt(int players, int numSamples, uint32_t i
     instrumentWorkChannels_ = 0;
 }
 
-float AudioEngine::mixSeatGenerators(int player, juce::AudioBuffer<float>& chainBuf, int numSamples) noexcept
+template <int Parties>
+void AudioEngine::mixSeatGenerators(int player, juce::AudioBuffer<float>& buf, int numSamples,
+                                    const SharedLevel<Parties>& behind, bool dry) noexcept
 {
     const uint32_t bit = 1u << player;
-    const int chans = juce::jmin(kChainChannels, chainBuf.getNumChannels());
-    float monitorBoost = 1.0f;
+    const int chans = juce::jmin(kChainChannels, buf.getNumChannels());
+    auto& fronts = seatLevels_[(size_t) player].sourceFront;
 
     // A REPLACE-mode source routed here replaces the seat's input (v38: the
     // memcpy), so the input is cleared before the sources are summed in.
-    bool replace = false;
-    for (int q = 0; q < kMaxPlayers; ++q)
-    {
-        const auto& cs = chart_[(size_t) q];
-        if (cs.renderedRt && (cs.targetsRt & bit) != 0 && cs.replaceRt) replace = true;
-    }
-    if (replace)
-        for (int ch = 0; ch < chans; ++ch)
-            juce::FloatVectorOperations::clear(chainBuf.getWritePointer(ch), numSamples);
+    for (const auto& cs : chart_)
+        if (cs.renderedRt && (cs.targetsRt & bit) != 0 && cs.replaceRt)
+        {
+            for (int ch = 0; ch < chans; ++ch)
+                juce::FloatVectorOperations::clear(buf.getWritePointer(ch), numSamples);
+            break;
+        }
 
     // A generator entering N seats enters each at 1/N (shareRt): the rigs' sum
-    // on the master then matches the one-seat route. The monitor boost (gain
-    // above unity, #753) still applies on every target seat, so each seat's
-    // share is raised alike and the sum keeps the one-seat level.
-    const auto mixIn = [&](const float* src, float share)
+    // on the master then matches the one-seat route.
+    const auto mixIn = [&](int source, const float* src, float front)
     {
+        float& last = fronts[(size_t) source];
         for (int ch = 0; ch < chans; ++ch)
-        {
-            if (share == 1.0f) juce::FloatVectorOperations::add(chainBuf.getWritePointer(ch), src, numSamples);
-            else juce::FloatVectorOperations::addWithMultiply(chainBuf.getWritePointer(ch), src, share, numSamples);
-        }
+            rampOrScaleAdd(buf.getWritePointer(ch), src, numSamples, last, front);
+        last = front;
     };
     for (int q = 0; q < kMaxPlayers; ++q)
     {
         const auto& cs = chart_[(size_t) q];
-        if (! cs.renderedRt || (cs.targetsRt & bit) == 0) continue;
-        mixIn(cs.scratch.data(), cs.shareRt);
-        monitorBoost = std::max(monitorBoost, cs.boostRt);
+        if (cs.renderedRt && (cs.targetsRt & bit) != 0)
+            mixIn(q, cs.scratch.data(), behind.front(cs.levelRt) * cs.shareRt * (dry ? 1.0f : cs.driveRt));
     }
     if ((instrumentTargetsRt_ & bit) != 0)
+        mixIn(kMaxPlayers, instrumentMono_.data(), behind.front(instrumentGainCurrent_) * instrumentShareRt_);
+}
+
+// The device callback in AudioEngine.h uses it too.
+template void AudioEngine::mixSeatGenerators(int, juce::AudioBuffer<float>&, int,
+                                             const SharedLevel<AudioEngine::SeatLevelsT::kSources + 1>&, bool) noexcept;
+
+float AudioEngine::sharedSeatLevelRt(int player, float guitarGain, float blockSeconds) noexcept
+{
+    auto& together = seatLevels_[(size_t) player].together;
+    std::array<float, SeatLevelsT::kSources + 1> all {};
+    all[0] = guitarGain;
+    const uint32_t bit = 1u << player;
+    for (int q = 0; q < kMaxPlayers; ++q)
     {
-        mixIn(instrumentMono_.data(), instrumentShareRt_);
-        monitorBoost = std::max(monitorBoost, instrumentBoostRt_);
+        const auto& cs = chart_[(size_t) q];
+        const bool here = cs.renderedRt && (cs.targetsRt & bit) != 0;
+        // A sound that has ended keeps its volume, so its echoes ring out.
+        all[(size_t) q + 1] = here || together.decides(q + 1) ? cs.levelRt : 0.0f;
+        together.heard(q + 1, here && cs.soundRt, blockSeconds);
     }
-    return monitorBoost;
+    const bool instrumentHere = (instrumentTargetsRt_ & bit) != 0;
+    all[(size_t) kMaxPlayers + 1] = instrumentHere || together.decides(kMaxPlayers + 1) ? instrumentGainCurrent_ : 0.0f;
+    together.heard(kMaxPlayers + 1, instrumentHere && instrumentSoundRt_, blockSeconds);
+    return together.next(all, blockSeconds);
+}
+
+float AudioEngine::addChartRigRt(int player, dcrig::DspChain& rig, juce::AudioBuffer<float>& chainBuf, int numSamples,
+                                 const float* const* songMix, int songChannels, bool playing, bool dry,
+                                 float guitarLevel, float blockSeconds) noexcept
+{
+    auto& levels = seatLevels_[(size_t) player];
+    auto& buf    = chartRigBuffer_[(size_t) player];
+    const int chans = juce::jmin(kChainChannels, chainBuf.getNumChannels());
+    if (buf.getNumChannels() < chans || buf.getNumSamples() < numSamples) return -1.0f;
+
+    // Which volumes there are, and which of these sounds can be heard.
+    std::array<float, SeatLevelsT::kSources> gains {};
+    bool sound = false;
+    if (playing)
+    {
+        const uint32_t bit = 1u << player;
+        float makeup = kGuitarVoiceMakeup;
+        bool any = false;
+        for (int q = 0; q < kMaxPlayers; ++q)
+        {
+            const auto& cs = chart_[(size_t) q];
+            const bool here = cs.renderedRt && (cs.targetsRt & bit) != 0;
+            if (here) makeup = juce::jmin(makeup, cs.makeupRt);
+            any = any || here;
+            gains[(size_t) q] = here ? cs.levelRt : 0.0f;
+            levels.sources.heard(q, here && cs.soundRt, blockSeconds);
+            sound = sound || (here && cs.soundRt);
+            if (here && cs.replaceRt) chainBuf.clear(0, numSamples);
+        }
+        const bool instrumentHere = (instrumentTargetsRt_ & bit) != 0;
+        gains[(size_t) kMaxPlayers] = instrumentHere ? instrumentGainCurrent_ : 0.0f;
+        levels.sources.heard(kMaxPlayers, instrumentHere && instrumentSoundRt_, blockSeconds);
+        sound = sound || (instrumentHere && instrumentSoundRt_);
+        // It works on the sum, so a sound that doesn't need it goes first.
+        if (instrumentHere) makeup = 1.0f;
+        if (any || instrumentHere) levels.chartMakeup = makeup;
+    }
+    // Without a sound, the volume stays, so the echoes ring out at it.
+    const float chartLevel = playing ? levels.sources.next(gains, blockSeconds) : levels.chartLevel;
+    levels.chartLevel = chartLevel;
+
+    const unsigned edits = (unsigned) rig.rtEditGeneration();
+    const bool edited = edits != levels.chartRigEdits;
+    levels.chartRigEdits = edits;
+    const bool wasOver = levels.chartQuiet >= SeatLevelsT::kEchoSeconds;
+    levels.chartQuiet = sound  ? 0.0f : juce::jmin(SeatLevelsT::kEchoSeconds, levels.chartQuiet + blockSeconds);
+    levels.editQuiet  = edited ? 0.0f : juce::jmin(SeatLevelsT::kEchoSeconds, levels.editQuiet + blockSeconds);
+    const bool runs = juce::jmin(levels.chartQuiet, levels.editQuiet) < SeatLevelsT::kEchoSeconds;
+
+    // The loudest of the two works behind the plugins, see SeatLevels.h.
+    levels.together.heard(1, sound, blockSeconds);
+    std::array<float, SeatLevelsT::kSources + 1> both {};
+    both[0] = guitarLevel;
+    both[1] = chartLevel;
+    float behind = levels.together.next(both, blockSeconds);
+    if (! levels.pluginsBehind)
+    {
+        // Nothing comes between the two gains, so only their product counts. With a
+        // steady one behind, each volume moves in a straight line.
+        if (behind <= 0.0f) behind = 1.0f;
+        const float before = levels.behindFrom / behind;
+        levels.guitarRig *= before;
+        levels.chartRig  *= before;
+        levels.behindFrom = behind;
+    }
+    const auto distance = [behind](float level) { return level == behind ? 1.0f : behind > 0.0f ? level / behind : 0.0f; };
+    levels.behind = behind;
+
+    const float guitarPeak = dcrig::blockPeak(chainBuf.getArrayOfReadPointers(), chans, numSamples);
+    const float guitarTo = distance(guitarLevel);
+    for (int ch = 0; ch < chans; ++ch)
+        rampOrScale(chainBuf.getWritePointer(ch), numSamples, levels.guitarRig, guitarTo);
+    levels.guitarRig = guitarTo;
+
+    // Plugins would hear the makeup, and without a tone nothing was turned down.
+    const float makeup = dry || levels.pluginsBehind ? 1.0f : levels.chartMakeup;
+    const float chartTo = distance(chartLevel) * levels.echoGain() * makeup;
+    if (wasOver) levels.chartRig = chartTo;     // nothing was heard, so there is nothing to ramp from
+    if (runs || levels.chartRigRuns)
+    {
+        buf.clear(0, numSamples);
+        if (playing) mixSeatGenerators(player, buf, numSamples, levels.sources, dry);
+        if (! levels.chartRigRuns) rig.startAtTargetsRt();
+        if (rig.nodeCountRt() > 0)
+            rig.process(buf.getArrayOfWritePointers(), chans, numSamples, songMix, songChannels);
+        for (int ch = 0; ch < chans; ++ch)
+            rampOrScaleAdd(chainBuf.getWritePointer(ch), buf.getReadPointer(ch), numSamples, levels.chartRig, chartTo);
+    }
+    levels.chartRig = chartTo;
+    levels.chartRigRuns = runs;
+    return guitarPeak * juce::jmax(1.0f, guitarTo);
+}
+
+void AudioEngine::wantChartRigs()
+{
+    for (int p = 0; p < kMaxPlayers; ++p)
+    {
+        const uint32_t bit = 1u << p;
+        bool wanted = (instrumentRouteMask_.load(std::memory_order_relaxed) & bit) != 0;
+        for (int q = 0; q < kMaxPlayers && ! wanted; ++q)
+        {
+            const uint32_t mask = chart_[(size_t) q].routeMask.load(std::memory_order_relaxed);
+            // A source whose seats aren't live plays into its own.
+            wanted = chart_[(size_t) q].wantsRig.load(std::memory_order_relaxed) && ((mask & bit) != 0 || q == p);
+        }
+        if (wanted) dspRigs_[(size_t) p].wantChartRig();
+    }
 }
 
 void AudioEngine::renderChartSeatRt(int player, int numSamples) noexcept
 {
     auto& cs = chart_[(size_t) player];
     const bool enabled = cs.enabled.load(std::memory_order_relaxed);
-    float monitorBoost = 1.0f;
 
     // A block bigger than the prepared scratch skips the generators for that
     // ONE block rather than growing on the audio thread (audit #5).
@@ -4521,9 +4694,6 @@ void AudioEngine::renderChartSeatRt(int player, int numSamples) noexcept
         const dcsynth::ChartNoteTable* table = cs.table.load(std::memory_order_seq_cst);
         ChartVoiceSlot*                slot  = cs.voice.load(std::memory_order_seq_cst);
         dcsynth::ChartVoice*           voice = slot != nullptr ? slot->voice.get() : nullptr;
-        const bool playing = enabled && songClock_.valid && songClock_.playing
-                          && voice != nullptr && table != nullptr && table->count() > 0;
-
         if (enabled)
         {
             if (cs.runState != 1)
@@ -4531,7 +4701,6 @@ void AudioEngine::renderChartSeatRt(int player, int numSamples) noexcept
                 // Switched ON: a clean voice and a resync from the song clock.
                 if (voice != nullptr) voice->reset();
                 cs.scheduler.reset();
-                cs.gainCurrent = 0.0f;
                 cs.runState    = 1;
             }
             cs.scheduler.process(table, table != nullptr ? table->serial : 0,
@@ -4574,14 +4743,13 @@ void AudioEngine::renderChartSeatRt(int player, int numSamples) noexcept
         // A voice is somebody's arithmetic too; nothing non-finite enters a rig.
         float* scrub[1] = { mono };
         dcdsp::scrubNonFinite(scrub, 1, numSamples);
-        const float gain = cs.gain.load(std::memory_order_relaxed);
-        const float target = std::min(gain, 1.0f);
-        if (playing) monitorBoost = std::max(monitorBoost, gain);
-        rampOrScale(mono, numSamples, cs.gainCurrent, target);
-        cs.gainCurrent = target;
+        cs.levelRt = cs.gain.load(std::memory_order_relaxed);
+        cs.soundRt = dcrig::blockPeak(scrub, 1, numSamples) > kChartHeard;
+        if (slot != nullptr) cs.driveRt = slot->kind == DCA_CHART_VOICE_GUITAR ? kGuitarVoiceDrive
+                                              : slot->kind == DCA_CHART_VOICE_BASS ? kBassVoiceDrive : 1.0f;
+        if (slot != nullptr) cs.makeupRt = slot->kind == DCA_CHART_VOICE_GUITAR ? kGuitarVoiceMakeup : 1.0f;
 
         cs.replaceRt  = enabled && cs.mode.load(std::memory_order_relaxed) == DCA_CHART_SOURCE_REPLACE;
-        cs.boostRt    = monitorBoost;
         cs.renderedRt = true;
     }
 }

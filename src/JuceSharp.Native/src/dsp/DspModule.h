@@ -171,6 +171,11 @@ public:
     // Message thread or audio thread (state clear only, no alloc).
     virtual void reset() = 0;
 
+    // Audio thread, right before process(): the module was not run for a while, so
+    // nothing of the old sound is left to blend with. A module that ramps its gain
+    // from where the last block ended starts this block at the new value instead.
+    virtual void startAtTargets() {}
+
     // Set one parameter by id. Returns false if the id is unknown. Cheap.
     virtual bool setParam(const char* id, float value) = 0;
 
@@ -254,6 +259,10 @@ public:
 
     // Latency this module adds, in samples (0 for most). Reported for PDC.
     virtual int latencySamples() const { return 0; }
+
+    /// True while the module passes the sound through because its content is
+    /// still being read in the background. Any thread, lock-free.
+    virtual bool loading() const noexcept { return false; }
 
     // The module type id this instance was created from.
     virtual const char* typeId() const = 0;

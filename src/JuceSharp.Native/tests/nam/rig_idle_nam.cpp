@@ -20,6 +20,7 @@
 #include "AudioEngine.h"
 #include "NullAudioIODevice.h"
 #include "dsp/IdleSleep.h"
+#include "dsp/RigPair.h"
 
 #include <juce_events/juce_events.h>
 
@@ -295,6 +296,78 @@ int runTests(const std::vector<std::string>& models)
     return g_failures ? 1 : 0;
 }
 
+/// A chart sound that is switched on during a song gets a rig of its own. The capture in it loads in the
+/// background and passes the sound through until then, so the sound must stay in the guitar's rig that long.
+void runChartRigTests(const std::string& model)
+{
+    // `waits`: the capture of the second rig is loaded before the song starts.
+    const auto play = [&](bool waits)
+    {
+        std::vector<float> heard;
+        Engine eng(256, false);
+        if (! eng.ok() || ! eng.buildRig({ model })) { fail("chart rig: setup failed"); return heard; }
+        auto& e = eng.e();
+        const int rate = kRate;
+        TransportSource song(e);
+        juce::MemoryBlock wav;
+        {
+            juce::AudioBuffer<float> silence(1, 3 * rate);
+            silence.clear();
+            std::unique_ptr<juce::OutputStream> out = std::make_unique<juce::MemoryOutputStream>(wav, false);
+            auto writer = juce::WavAudioFormat().createWriterFor(out, juce::AudioFormatWriterOptions{}
+                .withSampleRate(rate).withNumChannels(1).withBitsPerSample(16));
+            writer->writeFromAudioSampleBuffer(silence, 0, silence.getNumSamples());
+        }
+        dca_chart_note held{};
+        held.start_seconds = 0.02; held.release_seconds = 2.0; held.sustain_seconds = 1.98;
+        held.pitch = 57; held.velocity = 1.0f; held.string_index = 2; held.fret = 3;
+        held.slide_to_fret = -1.0f; held.chord_id = -1; held.bend_first = -1;
+        std::string error;
+        if (song.openMemory(wav.getData(), wav.getSize(), "wav").isNotEmpty() || ! e.setSongClockSource(&song)
+            || ! e.setChartVoice(0, DCA_CHART_VOICE_GUITAR)
+            || ! e.setChartNotes(0, &held, 1, sizeof(held), nullptr, 0, error))
+        { fail("chart rig: the chart sound could not be set up " + error); return heard; }
+        for (int i = 0; i < 8; ++i) eng.pump(Engine::In::Silence, -1);
+        if (! e.setChartSourceEnabled(0, true)) fail("chart rig: enable failed");
+        if (waits)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+            for (int i = 0; i < 8; ++i) eng.pump(Engine::In::Silence, -1);
+        }
+        song.play();
+        for (int i = 0; i < kRate / 4 / eng.block(); ++i)
+        {
+            eng.pump(Engine::In::Silence, -1);
+            heard.insert(heard.end(), eng.out0().begin(), eng.out0().end());
+        }
+        e.setSongClockSource(nullptr);
+        return heard;
+    };
+    const auto ready = play(true), early = play(false);
+    const Cmp c = compare(ready, early);
+    std::printf("chart sound before its capture is loaded: peak %.1f dBFS, off by %.1f dBFS, esr %.1f dB\n",
+                dbfs(c.peak), dbfs(c.diffPeak), c.esr());
+    if (! (c.peak > 0.001)) fail("chart rig: the chart sound is inaudible - vacuous");
+    if (c.esr() > -10.0) fail("chart rig: the chart sound was heard without its amp");
+
+    // A host waits for "loading" before it switches to a new tone. Both rigs must be ready then.
+    dcrig::RigPair pair;
+    pair.prepare(kRate, 256, 2, 256);
+    pair.wantChartRig();
+    int early2 = 0;
+    for (int i = 0; i < 20; ++i)
+    {
+        const int id = pair.addNode(dcrig::createModule("namamp"), true);
+        float loading = 1.0f, loaded = 0.0f;
+        if (! pair.setStringParam(id, "modelPath", model.c_str())) fail("chart rig: no capture");
+        while (pair.getParam(id, "loading", loading) && loading == 1.0f) std::this_thread::yield();
+        if (! pair.chartForTest().getParam(id, "loaded", loaded) || loaded != 1.0f) ++early2;
+        pair.removeNode(id);
+    }
+    std::printf("new tones that were reported as loaded too early: %d of 20\n", early2);
+    if (early2 != 0) fail("chart rig: a tone counted as loaded before the chart sound's rig had it");
+}
+
 /// Mean and 99th percentile of the callback's wall time over `blocks` blocks.
 struct Timing { double meanUs = 0, p99Us = 0; };
 Timing timeBlocks(Engine& eng, int blocks, Engine::In what, long long pluckAt, int repluckEvery = 0)
@@ -376,5 +449,7 @@ int main(int argc, char** argv)
         std::printf("usage: juce_sharp_rig_idle_nam [--bench [--frames N]] <capture.nam> [<second.nam>]\n");
         return 2;
     }
-    return bench ? runBench(models, frames) : runTests(models);
+    if (bench) return runBench(models, frames);
+    runChartRigTests(models[0]);
+    return runTests(models);
 }

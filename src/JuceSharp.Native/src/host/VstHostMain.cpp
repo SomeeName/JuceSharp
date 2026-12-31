@@ -26,6 +26,7 @@
 #include <juce_gui_extra/juce_gui_extra.h>
 
 #include "dotcharter_vst_bridge.h"
+#include "../Vst3PluginId.h"
 
 #if defined(_WIN32)
  #define WIN32_LEAN_AND_MEAN
@@ -116,12 +117,16 @@ struct HostedPlugin
     std::unique_ptr<HostEditorWindow>           editor;   // MM thread only
     std::atomic<bool>                           bypass{false};
     int                                         seat = 0; // bridge v4 (#646): whose chain this slot is in
+    juce::String                                pluginId; // which plugin of the file, see Vst3PluginId.h
+    int                                         toldLatency = 0; // MM thread only: what the parent was last told
+
+    int latency() const { return instance != nullptr ? std::max(0, instance->getLatencySamples()) : 0; }
 };
 
 // ---------------------------------------------------------------------------
 // The host application.
 // ---------------------------------------------------------------------------
-class VstHostApplication : public juce::JUCEApplication
+class VstHostApplication : public juce::JUCEApplication, private juce::Timer
 {
 public:
     const juce::String getApplicationName() override    { return "DotCharter VST Host"; }
@@ -176,14 +181,9 @@ public:
 
         dcvb::header(view_)->childState.store(dcvb::kChildReady, std::memory_order_release);
 
-        // `hello` goes out BEFORE the pipe reader starts. The control pipe is a
-        // SYNCHRONOUS handle and Windows serialises synchronous I/O on one
-        // handle: with the reader already parked in its blocking ReadFile, this
-        // WriteFile waited for a read only the parent could complete — and a
-        // parent that waits for `hello` before it speaks (the lifecycle test,
-        // and any version-checking parent) deadlocked with it (4 launches in 70,
-        // docs/agents/rt-safety-and-tests.md). Nothing reads the pipe yet, so
-        // the write completes into the pipe buffer.
+        // `hello` goes out before the pipe reader starts, so that it is always the first line.
+        // It also used to deadlock the other way round, while the pipe was a synchronous handle
+        // (see finishIo and docs/agents/rt-safety-and-tests.md).
         auto hello = std::make_unique<juce::DynamicObject>();
         hello->setProperty("op",  "hello");
        #if defined(_WIN32)
@@ -195,12 +195,14 @@ public:
         writePipeLine(juce::JSON::toString(juce::var(hello.release()), true));
 
         pipeThread_ = std::thread([this] { pipeReaderLoop(); });
+        startTimer(250);
 
         logLine("ready (sr=" + juce::String(sampleRate_) + ", block=" + juce::String(blockSize_) + ")");
     }
 
     void shutdown() override
     {
+        stopTimer();
         running_.store(false, std::memory_order_release);
        #if defined(_WIN32)
         if (reqEvent_ != nullptr) ::SetEvent((HANDLE) reqEvent_); // wake the worker
@@ -219,6 +221,38 @@ public:
     void systemRequestedQuit() override { quit(); }
 
 private:
+    // ---- latency -----------------------------------------------------------
+    // A plugin can change its latency at any time, for example when it gets its settings or when the
+    // user turns a knob. This looks on the message thread instead of listening to the plugin, because
+    // a plugin may announce it on the audio worker, which must not lock, allocate or write to a pipe.
+    void timerCallback() override
+    {
+        for (auto& kv : slots_) tellLatencyIfNew(*kv.second);
+        if (instrument_ != nullptr) tellLatencyIfNew(*instrument_);
+    }
+
+    // An event with a newer latency can reach the parent before a reply with an older one.
+    // So after such a reply, the next timer tick sends every latency once more.
+    void tellLatencyAgain()
+    {
+        for (auto& kv : slots_) kv.second->toldLatency = -1;
+        if (instrument_ != nullptr) instrument_->toldLatency = -1;
+    }
+
+    void tellLatencyIfNew(HostedPlugin& slot)
+    {
+        const int latency = slot.latency();
+        if (latency == slot.toldLatency) return;
+        slot.toldLatency = latency;
+        auto ev = std::make_unique<juce::DynamicObject>();
+        ev->setProperty("op", "event");
+        ev->setProperty("event", "latencyChanged");
+        ev->setProperty("slot", slot.slotId);
+        ev->setProperty("latency", latency);
+        ev->setProperty("sr", sampleRate_);
+        writePipeLine(juce::JSON::toString(juce::var(ev.release()), true));
+    }
+
     // ---- bridge ------------------------------------------------------------
     bool openBridge()
     {
@@ -524,7 +558,7 @@ private:
         for (int attempt = 0; attempt < 50; ++attempt)
         {
             HANDLE hp = ::CreateFileA(full.toRawUTF8(), GENERIC_READ | GENERIC_WRITE,
-                                      0, nullptr, OPEN_EXISTING, 0, nullptr);
+                                      0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
             if (hp != INVALID_HANDLE_VALUE) { pipe_ = hp; return true; }
             if (::GetLastError() == ERROR_PIPE_BUSY) ::WaitNamedPipeA(full.toRawUTF8(), 200);
             else ::Sleep(100);
@@ -535,13 +569,30 @@ private:
        #endif
     }
 
+   #if defined(_WIN32)
+    // The pipe is overlapped, so that an event can be written while the reader waits. Windows runs the
+    // calls on a synchronous handle one after the other: such a write waited until the parent sent its
+    // next command, and with it the message thread and every plugin window.
+    template <class Start>
+    static bool finishIo(HANDLE hp, DWORD& transferred, Start&& start)
+    {
+        OVERLAPPED io{};
+        io.hEvent = ::CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (io.hEvent == nullptr) return false;
+        const bool started = start(&io) || ::GetLastError() == ERROR_IO_PENDING;
+        const bool ok = started && ::GetOverlappedResult(hp, &io, &transferred, TRUE);
+        ::CloseHandle(io.hEvent);
+        return ok;
+    }
+   #endif
+
     void closePipe()
     {
        #if defined(_WIN32)
         HANDLE hp = (HANDLE) pipe_.exchange(nullptr);
         if (hp != nullptr)
         {
-            ::CancelIoEx(hp, nullptr); // unblock a pending synchronous ReadFile
+            ::CancelIoEx(hp, nullptr); // unblock a pending read
             ::CloseHandle(hp);
         }
        #endif
@@ -556,7 +607,8 @@ private:
         const juce::String withNl = line + "\n";
         const char* data = withNl.toRawUTF8();
         DWORD written = 0;
-        ::WriteFile(hp, data, (DWORD) std::strlen(data), &written, nullptr);
+        finishIo(hp, written, [&](OVERLAPPED* io)
+            { return ::WriteFile(hp, data, (DWORD) std::strlen(data), nullptr, io) != 0; });
        #endif
     }
 
@@ -570,7 +622,8 @@ private:
             HANDLE hp = (HANDLE) pipe_.load();
             if (hp == nullptr) break;
             DWORD got = 0;
-            if (! ::ReadFile(hp, buf, sizeof(buf), &got, nullptr) || got == 0)
+            if (! finishIo(hp, got, [&](OVERLAPPED* io) { return ::ReadFile(hp, buf, sizeof(buf), nullptr, io) != 0; })
+                || got == 0)
             {
                 // Pipe broken = parent gone (or closing). Exit.
                 if (running_.load(std::memory_order_acquire))
@@ -695,17 +748,33 @@ private:
                 const int blk = (int) obj->getProperty("block");
                 juce::String err;
                 std::optional<int> latency;
+                auto latencies = std::make_unique<juce::DynamicObject>();
                 onMessageThread([&]
                 {
                     err = prepareAll(sr, blk);
-                    if (err.isEmpty()) latency = instrumentLatency();
+                    if (err.isNotEmpty()) return;
+                    latency = instrumentLatency();
+                    for (auto& kv : slots_) latencies->setProperty(kv.first, kv.second->latency());
                 });
                 // Many instruments report another latency at another rate. The field is
-                // missing when no instrument is loaded.
+                // missing when no instrument is loaded. `latencies` has the slots of the chain.
                 reply(err.isEmpty(), [&](juce::DynamicObject& r)
                 {
+                    r.setProperty("latencies", juce::var(latencies.release()));
                     if (latency) r.setProperty("latency", *latency);
                 }, err);
+                onMessageThread([&] { tellLatencyAgain(); });
+                return;
+            }
+            if (op == "list")
+            {
+                // Which plugins the file holds. Runs the code of the file, so a parent asks a
+                // process that has nothing else to lose.
+                const juce::String path = obj->getProperty("path").toString();
+                juce::Array<juce::var> plugins;
+                onMessageThread([&] { plugins = listPlugins(path); });
+                reply(! plugins.isEmpty(), [&](juce::DynamicObject& r) { r.setProperty("plugins", plugins); },
+                      plugins.isEmpty() ? "VST3: no descriptors for " + path : juce::String());
                 return;
             }
             if (op == "load")
@@ -723,17 +792,23 @@ private:
                 // Absent parses to 0 (seat 0); anything out of range is
                 // refused, never clamped onto another player's chain.
                 const int          seat = (int) obj->getProperty("seat");
+                // The id from `list`. It wins over the component index.
+                juce::String pluginId = obj->getProperty("plugin").toString();
                 juce::String err, name;
                 int latency = 0;
+                bool missing = false;
                 if (seat < 0 || seat >= dcvb::kMaxSeats)
                 {
                     reply(false, nullptr, "seat " + juce::String(seat) + " is out of range");
                     return;
                 }
-                onMessageThread([&] { err = loadChainSlot(slot, path, bypass, latency, name, component, seat); });
+                onMessageThread([&] { err = loadChainSlot(slot, path, bypass, latency, name, component, seat, pluginId, missing); });
                 reply(err.isEmpty(), [&](juce::DynamicObject& r)
                 {
+                    if (missing) r.setProperty("missing", true);
+                    else         r.setProperty("plugin", pluginId);
                     r.setProperty("latency", latency);
+                    r.setProperty("sr", sampleRate_);
                     r.setProperty("name", name);
                 }, err);
                 return;
@@ -809,8 +884,19 @@ private:
                 const juce::String slot  = obj->getProperty("slot").toString();
                 const juce::String state = obj->getProperty("state").toString();
                 bool found = false;
-                onMessageThread([&] { found = loadState(slot, state); });
-                reply(found);
+                int latency = 0;
+                onMessageThread([&]
+                {
+                    found = loadState(slot, state);
+                    if (auto* s = findSlot(slot)) latency = s->latency();
+                });
+                reply(found, [&](juce::DynamicObject& r)
+                {
+                    if (! found) return;
+                    r.setProperty("latency", latency);
+                    r.setProperty("sr", sampleRate_);
+                });
+                onMessageThread([&] { tellLatencyAgain(); });
                 return;
             }
             reply(false, nullptr, "unknown op: " + op);
@@ -827,29 +913,64 @@ private:
     // bundle does not have is REJECTED, never clamped onto component 0: a
     // silently substituted plugin is a saved rig that reloads as a different
     // effect.
+    // With a `pluginId` the index doesn't matter, and an id the file doesn't have sets `missing`.
+    // On success `pluginId` names the plugin that was created.
     std::unique_ptr<juce::AudioPluginInstance> createInstance(const juce::String& path, juce::String& err,
-                                                              int component = 0)
+                                                              int component, juce::String& pluginId, bool& missing)
     {
         juce::OwnedArray<juce::PluginDescription> descs;
         vst3_->findAllTypesForFile(descs, path);
         if (descs.isEmpty()) { err = "VST3: no descriptors for " + path; return nullptr; }
+        if (pluginId.isNotEmpty())
+        {
+            component = dotcharter::indexOfVst3Plugin(descs, pluginId);
+            if (component < 0)
+            {
+                missing = true;
+                err = "VST3: " + path + " has no plugin with the id " + pluginId;
+                return nullptr;
+            }
+        }
         if (component < 0 || component >= descs.size())
         {
             err = "VST3: component " + juce::String(component) + " of " + path + " does not exist ("
                 + juce::String(descs.size()) + " declared)";
             return nullptr;
         }
+        pluginId = dotcharter::vst3PluginId(*descs[component]);
         return vst3_->createInstanceFromDescription(*descs[component], (double) sampleRate_, blockSize_, err);
+    }
+
+    juce::Array<juce::var> listPlugins(const juce::String& path)
+    {
+        juce::OwnedArray<juce::PluginDescription> descs;
+        vst3_->findAllTypesForFile(descs, path);
+        juce::Array<juce::var> plugins;
+        for (int i = 0; i < descs.size(); ++i)
+        {
+            const auto& desc = *descs[i];
+            const auto id = dotcharter::vst3PluginId(desc);
+            // The same class twice: only the first one can be loaded by the id.
+            if (dotcharter::indexOfVst3Plugin(descs, id) != i) continue;
+            auto item = std::make_unique<juce::DynamicObject>();
+            item->setProperty("index", i);
+            item->setProperty("id", id);
+            item->setProperty("name", desc.name);
+            item->setProperty("vendor", desc.manufacturerName);
+            item->setProperty("instrument", desc.isInstrument);
+            plugins.add(juce::var(item.release()));
+        }
+        return plugins;
     }
 
     juce::String loadChainSlot(const juce::String& slotId, const juce::String& path,
                                bool bypass, int& latencyOut, juce::String& nameOut,
-                               int component = 0, int seat = 0)
+                               int component, int seat, juce::String& pluginId, bool& missing)
     {
         unloadChainSlot(slotId); // replace-in-place semantics
 
         juce::String err;
-        auto inst = createInstance(path, err, component);
+        auto inst = createInstance(path, err, component, pluginId, missing);
         if (inst == nullptr) return err.isNotEmpty() ? err : "load failed";
 
         juce::AudioProcessor::BusesLayout layout;
@@ -866,7 +987,8 @@ private:
         slot->instance = std::move(inst);
         slot->bypass.store(bypass, std::memory_order_relaxed);
         slot->seat = seat;
-        latencyOut = std::max(0, slot->instance->getLatencySamples());
+        slot->pluginId = pluginId;
+        latencyOut = slot->toldLatency = slot->latency();
         nameOut    = slot->instance->getName();
 
         {
@@ -921,7 +1043,9 @@ private:
         unloadInstrument();
 
         juce::String err;
-        auto inst = createInstance(path, err, component);
+        juce::String pluginId;
+        bool missing = false;
+        auto inst = createInstance(path, err, component, pluginId, missing);
         if (inst == nullptr) return err.isNotEmpty() ? err : "load failed";
 
         juce::AudioProcessor::BusesLayout layout;
@@ -935,7 +1059,7 @@ private:
         slot->slotId = "instrument";
         slot->path   = path;
         slot->instance = std::move(inst);
-        latencyOut = std::max(0, slot->instance->getLatencySamples());
+        latencyOut = slot->toldLatency = slot->latency();
         nameOut    = slot->instance->getName();
 
         {

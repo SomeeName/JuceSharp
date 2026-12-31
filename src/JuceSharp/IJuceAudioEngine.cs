@@ -86,6 +86,9 @@ public interface IJuceAudioEngine : IDisposable
     /// <inheritdoc cref="JuceAudioEngine.SetInputGain(float)" />
     void SetInputGain(float gain);
 
+    /// <inheritdoc cref="JuceAudioEngine.SetGuitarGain(float)" />
+    void SetGuitarGain(float gain);
+
     /// <inheritdoc cref="JuceAudioEngine.SetInputPitchShift(float)" />
     void SetInputPitchShift(float semitones);
 
@@ -337,6 +340,11 @@ public interface IJuceAudioEngine : IDisposable
 
     /// <inheritdoc cref="JuceAudioEngine.SeekTogether" />
     void SeekTogether(IReadOnlyList<JuceAudioSource> sources, TimeSpan position, bool play);
+    /// <inheritdoc cref="JuceAudioEngine.JoinStems" />
+    void JoinStems(JuceAudioSource song, IReadOnlyList<JuceAudioSource> stems, bool play, bool muteSong);
+
+    /// <inheritdoc cref="JuceAudioEngine.BufferStems" />
+    bool BufferStems(JuceAudioSource song, IReadOnlyList<JuceAudioSource> stems, TimeSpan timeout);
 
     /// <inheritdoc cref="JuceAudioEngine.EnumerateOutputDevicesLive" />
     IReadOnlyList<JuceAudioDevice> EnumerateOutputDevicesLive();
@@ -363,6 +371,9 @@ public interface IJuceAudioEngine : IDisposable
 
     /// <inheritdoc cref="JuceAudioEngine.LoadPlugin(string, int)" />
     IJuceAudioPlugin LoadPlugin(string path, int componentIndex);
+
+    /// <inheritdoc cref="JuceAudioEngine.LoadPlugin(string, string)" />
+    IJuceAudioPlugin LoadPlugin(string path, string pluginId);
 
     /// <inheritdoc cref="JuceAudioEngine.OpenMidiInput(int, Action{JuceMidiMessage})" />
     IJuceMidiInput OpenMidiInput(int deviceIndex, Action<JuceMidiMessage> handler);

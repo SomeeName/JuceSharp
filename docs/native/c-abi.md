@@ -2,7 +2,7 @@
 
 The public C header is `src/JuceSharp.Native/include/dotcharter_audio.h`.
 Every function uses C linkage and the cdecl calling convention. The current
-`DCA_ABI_VERSION` is **46**, and the header exports **224** functions
+`DCA_ABI_VERSION` is **59**, and the header exports **249** functions
 (`grep -c '^DCA_API'` — re-measure rather than carrying this number forward;
 it read 148 at v32, still said so after v33 shipped, and said 162 through the
 whole v34 engine wave that added 14. `AbiExceptionGuardLintTests` now asserts
@@ -115,6 +115,7 @@ to tell shared / exclusive / low-latency apart.
 |---|:--:|---|
 | `dca_engine_set_monitor_gain` | v1 | Direct-monitor gain, ramped across the block. |
 | `dca_engine_set_input_gain` | v1 | Pre-chain input trim, ramped. |
+| `dca_engine_set_guitar_gain` | v56 | Level of the live guitar after the rig, 0 to 4, ramped. |
 | `dca_engine_get_input_peak` | v1 | Read-and-reset the input peak (linear). |
 | `dca_engine_set_input_pitch_shift` | v17 | Drop-tune amount in semitones (seat 0). |
 | `dca_engine_set_input_pitch_shift_mode` | v18 (meaning changed at v25) | Drop-tune quality/lag mode. |
@@ -314,6 +315,15 @@ A commit or abort with nothing open is still rejected.
 `dca_engine_destroy` ends an open scope rather than leaking the nodes it is
 holding for retirement.
 
+### Lanes (ABI v58)
+
+| Export | Since | Purpose |
+|---|:--:|---|
+| `dca_engine_dsp_set_node_lane` | v58 | Put a node into lane 0 (where new ones are) or 1. |
+| `dca_engine_dsp_set_lanes_for_player` | v58 | `DCA_DSP_LANES_CLOSED` / `_OLD` / `_NEW`: two rigs side by side, and which one is heard. The change from one to the other is a fade of 10 ms. |
+
+This changes a whole rig without a gap, also when both have splits. The header has the steps.
+
 ### Branch delay compensation (ABI v34)
 
 | Export | Since | Purpose |
@@ -490,12 +500,14 @@ engine; never called from an audio callback.
 | `dca_source_set_pan` | v1 | Stereo position, clamped to `[-1, +1]`. |
 | `dca_source_set_tempo` | v1 | Rubber Band time-stretch factor (1 = normal). |
 | `dca_source_set_pitch_semitones` | v1 | Rubber Band pitch shift. |
-| `dca_engine_set_stretch_quality` | — | 0 = R3 (Finer), 1 = R2 (Faster). Only affects sources opened **after** the call. |
+| `dca_engine_set_stretch_quality` | — | 0 = R3 (Finer), 1 = R2 (Faster). Only affects sources opened **after** the call, never the stem group (always R3). |
 | `dca_source_set_stem_grouped` | — | Join / leave the single shared stem-group stretcher. |
+| `dca_engine_join_stems` | v57 | Stems join a playing or paused song at the position it has been read to. The song can be muted in the same step. |
+| `dca_engine_buffer_stems` | v57 | Before the join: waits, with a time limit, until streamed stems have read enough at the position of the song. |
 | `dca_engine_set_stem_group_tempo` | — | Tempo on the shared group stretcher. |
 | `dca_engine_set_stem_group_pitch` | — | Pitch on the shared group stretcher. |
 
-Grouped sources bypass their own stretcher and are summed into one bus driven
+Grouped sources have no stretcher of their own and are summed into one bus driven
 by a single stretcher — that is what avoids the comb-filter artefacts
 independent per-stem stretchers create. Per-source tempo/pitch are no-ops
 while grouped.
@@ -513,6 +525,7 @@ while grouped.
 | `dca_plugin_load_vst3` | v1 | Load component 0 of a VST3 bundle on the message thread. |
 | `dca_plugin_count_vst3_components` | v33 | How many plugins the bundle declares. |
 | `dca_plugin_load_vst3_component` | v33 | Load ONE component by index; an index the bundle lacks is rejected, never clamped. |
+| `dca_plugin_load_vst3_by_id` | v59 | Load ONE plugin by its id, for a saved choice; `DCA_ERR_NOT_FOUND` when the file no longer has it. |
 | `dca_plugin_unload` | v1 | Editor-safe teardown, then destroy. |
 | `dca_plugin_attach_to_input` | v1 | Insert into the input chain (seat 0). |
 | `dca_plugin_attach_to_input_for_player` | v28 | Insert into **one seat's** input chain. |

@@ -263,7 +263,8 @@ ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
 The `juce_sharp_rtcheck` target depends on `dc_test_halfgain_plugin`, so that
 same build step also produces the test-only VST3 at
-`build/test-plugins/DcTestHalfGain.vst3` (offline: JUCE's bundled VST3 SDK).
+`build/test-plugins/DcTestHalfGain.vst3` (offline: JUCE's bundled VST3 SDK), and
+`DcTestSuite.vst3` beside it, a file with several plugins (`dc_test_suite`).
 The JuceSharp suite run after it (`tools/agent/Invoke-Gate.ps1 -Solution
 JuceSharp\JuceSharp.sln ...`, which builds no native code) therefore RUNS
 `VstSandboxSeatEndToEndTests` instead of skipping it; the full native build
@@ -479,15 +480,15 @@ part of `ALL`. The test still skips without it and names the path it looked for.
   scenario exists to measure. Worth fixing properly one day — a flaky gate
   teaches agents to ignore it.
 - **`juce_vst_host.exe` writes `hello` BEFORE it starts `pipeReaderLoop`
-  (JuceSharp #28).** The control pipe is a SYNCHRONOUS handle and Windows
+  (JuceSharp #28).** The control pipe was a SYNCHRONOUS handle until ABI v59 and Windows
   serialises synchronous I/O on one handle; `hello` used to go out after the
   reader had parked in its blocking `ReadFile`, so it waited for a read only
   the parent could complete, and a parent that waits for `hello` before it
   speaks (`VstHostChildLifecycleTests`) deadlocked in 4 launches of 70. Pinned
   by `VstHostChildLifecycleTests.TheChildSaysHelloBeforeItStartsReadingThePipe`.
-  The same serialisation still holds back any LATER unsolicited child write (an
-  `event` line) until the parent's next command — the product's
-  `VstSandboxHost` keeps the line moving with its commands and pings.
+  The same serialisation also held back every later event until the parent's next
+  command. The handle is overlapped now, so events go out at once
+  (`VstHostPluginListTests.ALatencyIsReportedAfterPrepare_AfterTheState_AndWhenThePluginChangesIt`).
 - **PHASE C flakes too, and re-running does NOT clear it (2026-08-23).** The
   paragraph above says the first move is to re-run; for phase C that is not
   enough. It failed THREE consecutive runs with "only 2 waits over 600 blocks"
@@ -532,7 +533,7 @@ part of `ALL`. The test still skips without it and names the path it looked for.
 
 ### The scenario roster — all 47 (76 by 2026-09-27: re-count)
 
-**2026-11-27, DotCharter #1082 appended `RtDiatonicHarmonizerFollowsNotesWithoutAllocating`: 129 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-11-21, ABI v51 (DotCharter #751) appended `RtSeatRoutingMasks` and `RtSeatRoutingKeepsTheLevel`: 127 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-11-15, ABI v50 (DotCharter #696) appended `RtSandboxEachSeatOwnsItsBridge`, `RtSandboxOverloadedSeatDropsOnlyItsOwnChain`, `RtSandboxWedgedChildPutsOnlyItsSeatInPollOnly`, `RtSandboxInstrumentOnAHealthySeatKeepsSounding` and `RtSandboxFourSeatsWaitAtMostOneBudget`: 121 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp` (116 before them).** **2026-11-15, bridge v4 (DotCharter #646) appended `RtSandboxInstrumentTripSharesTheCallbackDeadline` and `RtSandboxChildDropsARequestOverwrittenDuringItsCopy`: 99 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-11-15, bridge v4 (DotCharter #646) appended `RtSandboxRoutesEverySeatWithoutAllocating`: 97 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-10-24, ABI v49 appended `RtMonoOutputFoldsLAndRWithoutAllocating`: 96 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-10-20, ABI v48 appended `RtWemSourceIsPreloadedNeverStreamed`: 95 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-10-18, ABI v47 appended `RtExternalProcessInsertExchangesWithoutAllocatingAndFallsBackDry`: 94 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`; a full run printed 97 summary lines, all PASS.** **2026-10-13, JuceSharp #29 appended `RtCallbackLoadIsMeasuredWithoutAllocating`: 92 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp` (91 before it).** **2026-10-12, JuceSharp #31 appended `RtSparseOutputMaskIsPackedAndTheMasterBusKeepsLAndRApart`: 88 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp` (87 before it).** **2026-10-12, JuceSharp #32 appended the three `RtSpeedCrossingUnityIsSeamless*`: 87 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp` (84 before them).** **2026-10-07, #411 appended `RtPreloadedSourceHoldsSixteenBitPcm`: 82 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp` (81 before it).** **2026-09-28, the JUCE 9 port appended one (`RtMidiOutputRetriesARefusedSendAsJuce8Did`): a
+**2026-12-28, DotCharter #2703 appended six scenarios for the chart sound's own rig: 191 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-12-27, DotCharter #2676 appended `RtRigsWithSplitsFadeWithoutAGap`: 185 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-12-27, DotCharter #2657 appended five scenarios for stems that join: 184 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-12-27, DotCharter #2487 appended three `RtSong*` / `RtStems*` scenarios: 179 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-11-27, DotCharter #1082 appended `RtDiatonicHarmonizerFollowsNotesWithoutAllocating`: 129 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-11-21, ABI v51 (DotCharter #751) appended `RtSeatRoutingMasks` and `RtSeatRoutingKeepsTheLevel`: 127 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-11-15, ABI v50 (DotCharter #696) appended `RtSandboxEachSeatOwnsItsBridge`, `RtSandboxOverloadedSeatDropsOnlyItsOwnChain`, `RtSandboxWedgedChildPutsOnlyItsSeatInPollOnly`, `RtSandboxInstrumentOnAHealthySeatKeepsSounding` and `RtSandboxFourSeatsWaitAtMostOneBudget`: 121 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp` (116 before them).** **2026-11-15, bridge v4 (DotCharter #646) appended `RtSandboxInstrumentTripSharesTheCallbackDeadline` and `RtSandboxChildDropsARequestOverwrittenDuringItsCopy`: 99 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-11-15, bridge v4 (DotCharter #646) appended `RtSandboxRoutesEverySeatWithoutAllocating`: 97 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-10-24, ABI v49 appended `RtMonoOutputFoldsLAndRWithoutAllocating`: 96 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-10-20, ABI v48 appended `RtWemSourceIsPreloadedNeverStreamed`: 95 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`.** **2026-10-18, ABI v47 appended `RtExternalProcessInsertExchangesWithoutAllocatingAndFallsBackDry`: 94 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp`; a full run printed 97 summary lines, all PASS.** **2026-10-13, JuceSharp #29 appended `RtCallbackLoadIsMeasuredWithoutAllocating`: 92 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp` (91 before it).** **2026-10-12, JuceSharp #31 appended `RtSparseOutputMaskIsPackedAndTheMasterBusKeepsLAndRApart`: 88 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp` (87 before it).** **2026-10-12, JuceSharp #32 appended the three `RtSpeedCrossingUnityIsSeamless*`: 87 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp` (84 before them).** **2026-10-07, #411 appended `RtPreloadedSourceHoldsSixteenBitPcm`: 82 lines match `run("Rt` / `wanted("Rt` in `rt_main.cpp` (81 before it).** **2026-09-28, the JUCE 9 port appended one (`RtMidiOutputRetriesARefusedSendAsJuce8Did`): a
 full run prints 78 summary lines (75 registered scenarios, `RtRunListOrderIsPinned` and the
 two meta-assertions).** **Re-counted 2026-09-27 after ABI v37 appended two: 74 lines match
 `run("Rt` / `wanted("Rt` in `rt_main.cpp`, plus the two meta-scenarios.** The

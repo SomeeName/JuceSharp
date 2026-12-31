@@ -47,6 +47,34 @@ One entry per invariant / ABI wave. Read the entry for the area you touch; each 
   renders a two-wide bus into preallocated buffers and writes `(L + R) / 2`.
   `AbiV49Tests`, `RtMonoOutputFoldsLAndRWithoutAllocating`. → `native-engine-abi.md`
 
+- **The song is in the stem group with its stems (#2487),** and the group's one stretcher
+  is always R3. `StemGroupBus` adds the song last, so 100 % keeps its bits.
+  `RtSongAndTheSameStemAreTwiceAsLoudAtEverySpeed`,
+  `RtSongInTheGroupPlaysTheSameBitsAtFullSpeed`. → `native-engine-abi.md`
+
+- **ABI v59: a saved plugin of a VST3 file is loaded by its id** (`dca_plugin_load_vst3_by_id`).
+  A missing one is an error, never another plugin. The sandbox child lists a file, not the DLL.
+  `AbiV59Tests`, `VstHostPluginListTests`. → `native-engine-abi.md`
+
+- **ABI v58: a rig changes through two lanes** (`dca_engine_dsp_set_lanes_for_player`), not
+  through a splitter, which can't hold another one. The lanes are part of the published
+  snapshot (`DspChain::Order::lanes`), and every walk over it has to look at the lane.
+  `RtRigsWithSplitsFadeWithoutAGap`, `AbiV58Tests`. → `native-engine-abi.md`
+
+- **ABI v57: stems join a playing song with `dca_engine_join_stems`,** never with a seek:
+  the slowed song has been read ahead of what is heard, and a seek throws that away. A
+  read position is a few frames ahead of the output (`SongTransport`). Streamed stems first
+  need `dca_engine_buffer_stems`. `RtStreamedStemsJoinOnceTheyHaveReadAhead`,
+  `RtStemsJoinASongWithoutASkipAtEverySpeed`, `RtStemsJoinBetweenTwoBlocks`,
+  `AbiV57Tests`. → `native-engine-abi.md`
+
+- **ABI v56: the guitar's level is `dca_engine_set_guitar_gain`,** after the rig. The
+  input gain is before it and changes the distortion. A chart sound has a second rig
+  (`dsp/RigPair.h`) and its own level behind it. Every rig edit must go through
+  `RigPair`, so both stay the same.
+  `RtGuitarGainIsAfterTheRig`, `RtChartGainIsAfterTheRig`, `RtChartRigFollowsTheTone`, `AbiV56Tests`.
+  → `native-engine-abi.md`
+
 - **ABI v55: seek a song and its stems with `dca_engine_seek_sources`,** never
   source by source: a block in the middle leaves them one block apart. The callback
   never waits for the seek; it leaves the moving sources out (`SeekGate`).

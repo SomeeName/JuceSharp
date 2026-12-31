@@ -102,6 +102,7 @@ class CleanGainModule : public DspModule
 public:
     void prepare(double, int, int) override { primed_ = false; }
     void reset() override {}
+    void startAtTargets() override { primed_ = false; }
     bool setParam(const char* id, float v) override
     {
         if (std::strcmp(id, "gainDb") == 0) { gainDb_.store(v, std::memory_order_relaxed); return true; }

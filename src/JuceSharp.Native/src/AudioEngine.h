@@ -20,9 +20,12 @@
 #include "RemoteVstBridge.h"
 #include "RtDiag.h"
 #include "SeekGate.h"
+#include "SongTransport.h"
 #include "SeqlockClock.h"
 #include "dotcharter_vst_bridge.h"
 #include "dsp/DspChain.h"
+#include "dsp/RigPair.h"
+#include "SeatLevels.h"
 #include "dsp/DspModuleFactory.h"
 #include "dsp/cores/dcdsp_droptune.h"
 #include "synth/ChartScheduler.h"
@@ -30,6 +33,7 @@
 
 #include <atomic>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -147,7 +151,7 @@ public:
 
     // --- Stem group (shared stretcher) -----------------------------------
     /// Flag a transport source as part of the "stem group". When a source is
-    /// flagged in, its own Rubber Band stretcher is bypassed and its
+    /// flagged in, its own Rubber Band stretcher is released and its
     /// (un-stretched) post-gain post-pan output is routed into a single
     /// shared sub-mixer wrapped by ONE Rubber Band stretcher feeding the
     /// main mixer. This keeps multi-stem playback phase-coherent during
@@ -179,10 +183,21 @@ public:
     /// longer the song's continuation (JuceSharp #32). Control thread; the
     /// stems move one by one, so this cannot be one step with their seeks.
     void   resetStemGroupStretcher();
+    /// Test hook: the group has a stretcher, and it is the finer one (R3).
+    bool   stemGroupUsesFinerForTest() const noexcept;
+    /// Test hook: how many stretchers the group has built since it exists.
+    int    stemGroupBuildsForTest() const noexcept;
 
     /// Moves the sources, and with `play` starts them, between two audio blocks.
     /// Control thread.
     void   seekSources(TransportSource* const* sources, int count, double seconds, bool play);
+    /// Stems join the playing song at the position it has been read to, which is ahead of
+    /// the heard one while the group stretches. The song isn't moved, and nothing is reset
+    /// (dca_engine_join_stems). False when one of them isn't in the group.
+    bool   joinStems(TransportSource* song, TransportSource* const* stems, int count, bool play, bool muteSong);
+    /// Waits until the streamed ones of these stems have read enough to join the song where
+    /// it is by then (dca_engine_buffer_stems). `ready` is false when the time was up.
+    bool   bufferStems(const TransportSource* song, TransportSource* const* stems, int count, int timeoutMs, bool& ready);
     SeekGate& seekGate() noexcept { return seekGate_; }
 
     // --- Input monitoring -------------------------------------------------
@@ -191,6 +206,8 @@ public:
     void  setMonitorGain(float g) noexcept { monitorGain_.store(g, std::memory_order_relaxed); }
     /// Pre-monitor gain applied to incoming input samples (level/trim).
     void  setInputGain  (float g) noexcept { inputGain_  .store(g, std::memory_order_relaxed); }
+    /// The guitar's level (ABI v56). It works after the rig, see GuitarLevel.
+    void  setGuitarGain (float g) noexcept { guitarGain_ .store(g, std::memory_order_relaxed); }
 
     // --- Drop-tune pedal ---------------------------------------------------
     /// Semitone shift applied to the live input BEFORE the capture ring and
@@ -1162,9 +1179,7 @@ private:
             // and track peak.
             const float mon = owner_.monitorGain_.load(std::memory_order_relaxed);
             const float ing = owner_.inputGain_  .load(std::memory_order_relaxed);
-            // A seat that skips this block drops its ramp history.
-            const auto previousChartBoost = owner_.chartMonitorBoostCurrent_;
-            owner_.chartMonitorBoostCurrent_.fill(1.0f);
+            const float guitarGain = owner_.guitarGain_.load(std::memory_order_relaxed);
             // Re-amp (ABI v37): a seat with an injected take runs its rig even
             // on a device with no input at all. Nobody injecting = the pre-v37
             // condition exactly.
@@ -1260,7 +1275,9 @@ private:
                     bool  inputPluginsRan = false;
                     bool  bridgeSeatRan   = false;
                     float pmonNow         = 0.0f;
-                    float chartBoost      = 1.0f;
+                    float behindPrev      = 1.0f;   // the level behind the shared stages
+                    float behindNow       = 1.0f;
+                    float guitarRigPeak   = -1.0f;  // -1: the chart sound has no rig of its own
                 };
                 std::array<SeatBack, kMaxPlayers> seatBack{};
 
@@ -1479,7 +1496,35 @@ private:
                     // boundary while the knob is moving (see rampOrScale). One
                     // extra pass over 2 x numSamples floats; the same ramp on
                     // both channels, so a stereo pickup stays coherent.
+                    const float dt = (float) ((double) numSamples / juce::jmax(1.0, owner_.deviceSr_));
+                    auto& rigs   = owner_.dspRigs_[(size_t) p];
+                    auto& levels = owner_.seatLevels_[(size_t) p];
+                    auto& level  = owner_.guitarLevel_[(size_t) p];
+                    // ABI v47: an open game insert replaces everything from the rig to the sandbox.
+                    auto& extProc = owner_.extProc_[(size_t) p];
+                    const bool extEngaged = extProc.beginBlock();
+                    dcrig::DspChain* chartRig = extEngaged ? nullptr : rigs.chartRt();
+                    // Without a rig of its own, a chart sound shares the guitar's (SeatLevels.h).
+                    const bool wasShared = levels.sharedQuiet < SeatLevelsT::kEchoSeconds;
+                    levels.sharedQuiet = chartRig == nullptr && seatGenerator ? 0.0f : levels.sharedQuiet + dt;
+                    const bool shared = chartRig == nullptr && levels.sharedQuiet < SeatLevelsT::kEchoSeconds;
+                    levels.together.heard(0, haveInput && dcrig::blockPeak(pIn, pNch, numSamples) * ing > kGuitarHeard, dt);
+
                     const float ingPrev = owner_.inputGainCurrent_[(size_t) p];
+                    levels.behindFrom = levels.behind;
+                    float ingNow = ing;
+                    if (shared)
+                    {
+                        levels.behind = owner_.sharedSeatLevelRt(p, guitarGain, dt);
+                        ingNow = guitarGain == 0.0f ? 0.0f : ing * levels.together.front(guitarGain);
+                    }
+                    else
+                    {
+                        if (wasShared) level.start(guitarGain);
+                        level.next(guitarGain);
+                        ingNow = ing * level.front;
+                        levels.behind = level.behind;
+                    }
                     if (! haveInput)
                     {
                         // A generator-only seat (no input device): the rig
@@ -1498,7 +1543,7 @@ private:
                             if (src != nullptr)
                             {
                                 std::memcpy(dst, src, sizeof(float) * (size_t) numSamples);
-                                rampOrScale(dst, numSamples, ingPrev, ing);
+                                rampOrScale(dst, numSamples, ingPrev, ingNow);
                             }
                             else
                             {
@@ -1528,7 +1573,7 @@ private:
                                     if (pIn[c] != nullptr) s += pIn[c][i];
                                 dstL[i] = s * g;
                             }
-                            rampOrScale(dstL, numSamples, ingPrev, ing);
+                            rampOrScale(dstL, numSamples, ingPrev, ingNow);
                         }
                         else
                         {
@@ -1536,7 +1581,7 @@ private:
                             if (src != nullptr)
                             {
                                 std::memcpy(dstL, src, sizeof(float) * (size_t) numSamples);
-                                rampOrScale(dstL, numSamples, ingPrev, ing);
+                                rampOrScale(dstL, numSamples, ingPrev, ingNow);
                             }
                             else
                             {
@@ -1547,14 +1592,15 @@ private:
                             std::memcpy(chainBuf.getWritePointer(ch), dstL,
                                         sizeof(float) * (size_t) numSamples);
                     }
-                    owner_.inputGainCurrent_[(size_t) p] = ing;
+                    owner_.inputGainCurrent_[(size_t) p] = ingNow;
 
                     // ABI v38: the chart source and the routed instrument enter
-                    // the rig HERE — after the capture ring and the input trim,
-                    // before the in-house rig, the VST chain and the sandbox.
-                    const float chartBoost = seatGenerator
-                        ? owner_.mixSeatGenerators(p, chainBuf, numSamples)
-                        : 1.0f;
+                    // HERE, after the capture ring and the input trim. In the
+                    // game insert or while the chart's own rig is not built
+                    // yet, they share the guitar's way.
+                    const bool dry = ! extEngaged && ! levels.pluginsBehind && rigs.guitar().nodeCountRt() == 0;
+                    if (chartRig == nullptr && seatGenerator)
+                        owner_.mixSeatGenerators(p, chainBuf, numSamples, levels.together, dry);
 
                     // In-house DSP tone rig (0.16 Phase 0): the reorderable
                     // gate/drive/amp/cab/mod chain, run over the gained input
@@ -1575,9 +1621,8 @@ private:
                     // block comes back in place (or the dry input, on an
                     // underrun). Nothing published: one atomic load, then the
                     // rig path below exactly as before.
-                    auto& extProc = owner_.extProc_[(size_t) p];
-                    const bool extEngaged = extProc.beginBlock();
                     bool inputPluginsRan = false;
+                    float guitarRigPeak  = -1.0f;
                     bool bridgeSeatRan   = false;   // a seat above 0 round-tripped (bridge v4)
                     if (extEngaged)
                     {
@@ -1602,19 +1647,32 @@ private:
                     {
                     {
                         dcrig::RigIdleContext idleCtx;
-                        idleCtx.chainGeneration      = owner_.dspRigs_[(size_t) p].rtEditGeneration();
+                        idleCtx.chainGeneration      = rigs.guitar().rtEditGeneration();
                         idleCtx.inputChainGeneration = owner_.inputChainGeneration_.load(std::memory_order_acquire);
-                        idleCtx.inputGain            = ing;
-                        idleCtx.monitorGain          = pmonNow * chartBoost;
+                        idleCtx.inputGain            = ingNow;
+                        idleCtx.monitorGain          = pmonNow * (shared ? levels.behind : level.behind);
                         idleCtx.eqTrim               = owner_.eqTrimLin_.load(std::memory_order_relaxed);
                         idleCtx.eqRoute              = owner_.eqRoute_.load(std::memory_order_relaxed);
                         idleCtx.captureChannel       = owner_.inputCaptureChannel_[(size_t) p]
                                                            .load(std::memory_order_relaxed);
                         idleCtx.players              = players;
                         idleCtx.bridgeEnabled        = owner_.remoteBridges_[(size_t) p].isEnabled() ? 1 : 0;
-                        owner_.processDspRigLive(p, chainBuf, numSamples, out, numOutputChannels,
-                                                 idleCtx, eqRetune);
+                        // A guitar that is muted or missing next to a chart sound: once
+                        // its echoes are over, its rig costs nothing. An edit wakes it, so
+                        // the tails of removed modules can end.
+                        const bool guitarSilent = ! haveInput || (guitarGain == 0.0f && level.front == 0.0f);
+                        const unsigned edits = (unsigned) rigs.guitar().rtEditGeneration();
+                        levels.guitarQuiet = guitarSilent && edits == levels.guitarRigEdits ? levels.guitarQuiet + dt : 0.0f;
+                        levels.guitarRigEdits = edits;
+                        if (chartRig != nullptr && seatGenerator && levels.guitarQuiet > SeatLevelsT::kEchoSeconds)
+                            chainBuf.clear(0, numSamples);
+                        else
+                            owner_.processDspRigLive(p, chainBuf, numSamples, out, numOutputChannels,
+                                                     idleCtx, eqRetune);
                     }
+                    if (chartRig != nullptr)
+                        guitarRigPeak = owner_.addChartRigRt(p, *chartRig, chainBuf, numSamples, out, numOutputChannels,
+                                                             seatGenerator, dry, level.behind, dt);
 
                     // Run this seat's input plugin chain (under a short lock —
                     // plugins are not hot-swapped per block in normal use).
@@ -1632,7 +1690,10 @@ private:
                     if (bridgesArmed)
                         bridgeSeatRan = owner_.postRemoteBridgeSeat(p, chainBuf, numSamples);
                     }
-                    seatBack[(size_t) p] = { true, extEngaged, inputPluginsRan, bridgeSeatRan, pmonNow, chartBoost };
+                    levels.pluginsBehind = inputPluginsRan || (p == 0 ? bridgesArmed && owner_.remoteBridges_[0].isEnabled()
+                                                                      : bridgeSeatRan);
+                    seatBack[(size_t) p] = { true, extEngaged, inputPluginsRan, bridgeSeatRan, pmonNow,
+                                             levels.behindFrom, levels.behind, guitarRigPeak };
                     return true;
                 };
 
@@ -1730,14 +1791,13 @@ private:
 
                     // Sum this seat into the monitor mix. The per-player trim
                     // defaults to 1.0, so a single-player mix is unchanged.
-                    const float pmon = pmonNow * done.chartBoost;
-                    owner_.chartMonitorBoostCurrent_[(size_t) p] = done.chartBoost;
+                    const float pmon = pmonNow * done.behindNow;
                     // `|| pmonPrev > 0` matters: the old guard skipped the mix
                     // outright the moment the monitor reached zero, which is a
                     // full-amplitude cut in one sample — a CLICK, and the one
                     // gesture guaranteed to produce it is muting the monitor.
                     // The ramp has to run for the block that arrives at zero.
-                    const float pmonPrev = owner_.monitorGainCurrent_[(size_t) p] * previousChartBoost[(size_t) p];
+                    const float pmonPrev = owner_.monitorGainCurrent_[(size_t) p] * done.behindPrev;
                     if ((pmon > 0.0f || pmonPrev > 0.0f) && numOutputChannels > 0 && out != nullptr)
                     {
                         for (int ch = 0; ch < numOutputChannels; ++ch)
@@ -1748,15 +1808,18 @@ private:
                             if (dst == nullptr) continue;
                             rampOrScaleAdd(dst, src, numSamples, pmonPrev, pmon);
                         }
-                        owner_.monitorGainCurrent_[(size_t) p] = pmonNow;
                     }
+                    // Also behind a muted guitar. Otherwise the unmute would ramp from an old monitor gain.
+                    owner_.monitorGainCurrent_[(size_t) p] = pmonNow;
 
                     // Idle sleep bookkeeping for this seat: what the rig put on
                     // the device output this block (post-EQ, times the louder
                     // end of the monitor ramp, never below unity).
                     {
                         const float g = juce::jmax(1.0f, juce::jmax(pmon, pmonPrev));
-                        owner_.rigIdleEndBlock(p, localPeak * g, numSamples,
+                        // With two rigs, the guitar's may rest while the chart's plays.
+                        const float rigPeak = done.guitarRigPeak >= 0.0f ? done.guitarRigPeak : localPeak;
+                        owner_.rigIdleEndBlock(p, rigPeak * g, numSamples,
                                                inputPluginsRan || extEngaged
                                                    || (p == 0 ? owner_.bridgeRanThisBlock_ : bridgeSeatRan));
                     }
@@ -1989,15 +2052,14 @@ private:
 
     // --- Stem group ------------------------------------------------------
     // Lazily created when first source is grouped, torn down when last
-    // leaves. stemSubMixer_ holds the per-source panner outputs (which run
-    // through the source's bypassed Rubber Band stretcher); the shared
+    // leaves. stemBus_ sums the per-source panner outputs (a grouped source
+    // has no stretcher of its own while it is in here); the shared
     // stemGroupStretcher_ applies tempo/pitch to the SUM and feeds mixer_.
     std::mutex                                       stemGroupMutex_;
     /// Keeps the callback off the sources seekSources moves. One move at a time:
     /// the control side runs under stemGroupMutex_, which the callback never takes.
     SeekGate                                         seekGate_;
-    std::unique_ptr<juce::MixerAudioSource>          stemSubMixer_;
-    std::unique_ptr<class StemPositionableSource>    stemPositionable_;
+    std::unique_ptr<class StemGroupBus>              stemBus_;
     std::unique_ptr<class RubberBandAudioSource>     stemGroupStretcher_;
     std::unordered_set<TransportSource*>             stemSources_;
     std::atomic<float>                               stemGroupTempo_  { 1.0f };
@@ -2021,8 +2083,53 @@ private:
     /// Audio-thread-only; reseeded by prepareMasterBus, which runs with no
     /// callback in flight.
     std::array<float, kMaxPlayers> monitorGainCurrent_{};
-    std::array<float, kMaxPlayers> chartMonitorBoostCurrent_{};
+    /// Input gain times GuitarLevel::front.
     std::array<float, kMaxPlayers> inputGainCurrent_{};
+    /// The guitar's level (ABI v56) behind its rig, for one seat. Audio thread only.
+    struct GuitarLevel
+    {
+        float front  = 1.0f;
+        float behind = 1.0f;
+
+        void start(float gain) noexcept
+        {
+            front  = gain == 0.0f ? 0.0f : 1.0f;
+            behind = gain;
+        }
+
+        void next(float gain) noexcept
+        {
+            // Muted, the rig hears nothing either. Its echoes then end, and it may rest.
+            // Its input closes a block later, once nothing is heard, and it opens a
+            // block earlier than the level behind it.
+            const float frontTo = gain == 0.0f ? 0.0f : 1.0f;
+            const bool frontWaits = frontTo < front && behind > 0.0f;
+            if (! frontWaits) front = frontTo;
+            behind = gain;
+        }
+    };
+    std::array<GuitarLevel, kMaxPlayers> guitarLevel_{};
+    using SeatLevelsT = SeatLevels<kMaxPlayers>;
+    std::array<SeatLevelsT, kMaxPlayers> seatLevels_{};
+    /// Above this peak, the guitar counts as playing (-50 dBFS) and a chart sound as heard.
+    static constexpr float kGuitarHeard = 0.00316f;
+    static constexpr float kChartHeard  = 0.0001f;
+    /// The chart sound's recordings are about 10 dB (a bass 4 dB) hotter than the guitar that tones are made for.
+    /// In front of an amp, they are turned down by that much. The numbers are in docs/agents/chart-voice.md.
+    static constexpr float kGuitarVoiceDrive = 0.31622777f;
+    static constexpr float kBassVoiceDrive   = 0.63095734f;
+    /// A clean tone gets quieter by the whole 10 dB, a driven one hardly. 4 dB behind the chart sound's rig bring a
+    /// clean one back to the live guitar's level. They change no distortion. A bass is loud enough without it.
+    static constexpr float kGuitarVoiceMakeup = 1.58489319f;
+    /// The volume behind a stage that the guitar and the chart sounds share.
+    float sharedSeatLevelRt(int player, float guitarGain, float blockSeconds) noexcept;
+    /// Runs the chart sound's rig and adds it to the guitar's. Returns the guitar's peak.
+    float addChartRigRt(int player, dcrig::DspChain& rig, juce::AudioBuffer<float>& chainBuf, int numSamples,
+                        const float* const* songMix, int songChannels, bool playing, bool dry,
+                        float guitarLevel, float blockSeconds) noexcept;
+    /// Gives every seat that hears a chart sound or the instrument its second rig.
+    void wantChartRigs();
+    std::array<juce::AudioBuffer<float>, kMaxPlayers> chartRigBuffer_;
     // Drop-tune pedal (CSVD — dsp/cores/dcdsp_droptune.h). One engine; the "mode"
     // now only picks its splice-lag ceiling.
     //
@@ -2040,6 +2147,7 @@ private:
     std::array<std::array<std::vector<float>, 2>, kMaxPlayers> dropScratch_;
     std::array<std::array<float*, 2>, kMaxPlayers>            dropPtrs_{};
     std::atomic<float>         inputGain_  {1.0f};
+    std::atomic<float>         guitarGain_ {1.0f};
     // Per-player post-rig peak meters. [0] is the pre-v28 meter.
     std::array<std::atomic<float>, kMaxPlayers> inputPeak_{};
 
@@ -2182,6 +2290,7 @@ private:
         // The audio thread's runState, mirrored for the reaper.
         std::atomic<int>           runStateShared { 0 };
         std::atomic<bool>    enabled { false };
+        std::atomic<bool>    wantsRig { false };     // it was switched on once
         std::atomic<float>   gain    { 1.0f };
         std::atomic<double>  offset  { 0.0 };
         std::atomic<int>     mode    { DCA_CHART_SOURCE_MIX };
@@ -2190,16 +2299,18 @@ private:
         // Audio thread only from here on.
         dcsynth::ChartScheduler scheduler;
         std::vector<float>   scratch;        // sized in aboutToStart (2x headroom)
-        float                gainCurrent = 0.0f;
         int                  runState    = 0;    // 0 off, 1 on, 2 fading out after a disable
         // The replaced voice (`fading`) rendered sound in the last block and
         // has not finished its cross-fade.
         bool                 fadeRendering = false;
         // ABI v51, this block's render (renderSeatGeneratorsRt): `scratch` holds
-        // the gained mono source, mixed into every seat in `targetsRt`.
+        // the mono source without its gain, mixed into every seat in `targetsRt`.
         bool                 renderedRt = false;
         bool                 replaceRt  = false;
-        float                boostRt    = 1.0f;
+        bool                 soundRt    = false;    // it can be heard
+        float                levelRt    = 1.0f;     // its gain
+        float                driveRt    = 1.0f;     // what turns it into a guitar's level in front of an amp
+        float                makeupRt   = 1.0f;     // the part of it that comes back behind its own rig
         uint32_t             targetsRt  = 0;
         // 1 / (seats in targetsRt): a source entering N rigs enters each at 1/N,
         // so the master hears the level of the one-seat route (design D).
@@ -2234,7 +2345,7 @@ private:
     /// per block, then mixed into every target seat. Sized with the chart scratch.
     std::vector<float> instrumentMono_;
     uint32_t           instrumentTargetsRt_ = 0;
-    float              instrumentBoostRt_   = 1.0f;
+    bool               instrumentSoundRt_   = false;
     float              instrumentShareRt_   = 1.0f;   // 1 / seats it enters
     /// Audio thread (v51): the seats a generator enters this block.
     uint32_t           generatorSeatsRt_    = 0;
@@ -2247,8 +2358,10 @@ private:
     /// is the route already limited to live seats (0 = not routed this block).
     void renderSeatGeneratorsRt(int players, int numSamples, uint32_t instrumentMask) noexcept;
     /// Audio thread. Mixes every generator routed to seat `player` this block
-    /// into its chain buffer, after the input fill; returns the monitor boost.
-    float mixSeatGenerators(int player, juce::AudioBuffer<float>& chainBuf, int numSamples) noexcept;
+    /// into `buf`, in front of the stages behind `behind`. `dry`: no amp follows.
+    template <int Parties>
+    void mixSeatGenerators(int player, juce::AudioBuffer<float>& buf, int numSamples,
+                           const SharedLevel<Parties>& behind, bool dry) noexcept;
     /// Audio thread. Renders one seat's chart source into its scratch.
     void renderChartSeatRt(int player, int numSamples) noexcept;
     /// Audio thread. Seat `player` is outside the live range: its voice is
@@ -3477,7 +3590,7 @@ private:
                        const float* const* songMix = nullptr, int songChannels = 0) noexcept
     {
         if (! validPlayer(player)) return;
-        auto& rig = dspRigs_[(size_t) player];
+        auto& rig = dspRigs_[(size_t) player].guitar();
         if (rig.nodeCountRt() == 0) return; // cheap early-out (real atomic — never a lock on the audio thread)
         // kChainChannels, NOT buf.getNumChannels(): prepareMasterBus prepares the
         // rig for exactly 2 channels while chainBuffer_ may be wider (it is sized
@@ -3518,7 +3631,7 @@ private:
                            const dcrig::RigIdleContext& ctx, bool forceAwake) noexcept
     {
         if (! validPlayer(player)) return;
-        auto& rig  = dspRigs_[(size_t) player];
+        auto& rig  = dspRigs_[(size_t) player].guitar();
         auto& idle = rigIdle_[(size_t) player];
         if (rig.nodeCountRt() == 0) return;
         const int chainCh = juce::jmin(buf.getNumChannels(), kChainChannels);
@@ -3537,6 +3650,14 @@ private:
                 return;
             }
         }
+        // After a pause there is no old sound to ramp from (DotCharter #2489). A
+        // block can be longer than the pause, so it counts from two blocks on.
+        const auto now = std::chrono::steady_clock::now();
+        auto& last = rigLastRun_[(size_t) player];
+        if (std::chrono::duration<double>(now - last).count()
+            > juce::jmax(kRigPauseSeconds, 2.0 * (double) numSamples / juce::jmax(1.0, deviceSr_)))
+            rig.startAtTargetsRt();
+        last = now;
         rig.process(buf.getArrayOfWritePointers(), chainCh, numSamples, songMix, songChannels);
     }
 
@@ -3549,7 +3670,7 @@ private:
     void rigIdleEndBlock(int player, float heardPeak, int numSamples, bool downstreamOpaque) noexcept
     {
         if (! validPlayer(player)) return;
-        auto& rig = dspRigs_[(size_t) player];
+        auto& rig = dspRigs_[(size_t) player].guitar();
         rigIdle_[(size_t) player].endBlock(heardPeak, numSamples, rig.rtIdleHoldSamples(),
                                            ! downstreamOpaque && rig.rtMayRest());
     }
@@ -3581,23 +3702,26 @@ public:
     bool dspMoveNode(int nodeId, int newIndex) { int l; auto* r = rigOfNode(nodeId, l); return r && r->moveNode(l, newIndex); }
     bool dspSetBypass(int nodeId, bool bypassed) { int l; auto* r = rigOfNode(nodeId, l); return r && r->setBypass(l, bypassed); }
     bool dspSetNodeBranch(int nodeId, int branch) { int l; auto* r = rigOfNode(nodeId, l); return r && r->setNodeBranch(l, branch); }
-    bool dspGetNodeBranch(int nodeId, int& out) const { int l; auto* r = rigOfNode(nodeId, l); return r && r->getNodeBranch(l, out); }
+    bool dspGetNodeBranch(int nodeId, int& out) const { int l; auto* r = rigOfNode(nodeId, l); return r && r->guitar().getNodeBranch(l, out); }
+    // ABI v58, a fade between two rigs.
+    bool dspSetNodeLane(int nodeId, int lane) { int l; auto* r = rigOfNode(nodeId, l); return r && r->setNodeLane(l, lane); }
+    bool dspSetLanes(int player, int lanes) { return validPlayer(player) && dspRigs_[(size_t) player].setLanes(lanes); }
     // ABI v34 sidechain. Node-scoped, like every other per-node setter.
     bool dspSetNodeSidechain(int nodeId, int source) { int l; auto* r = rigOfNode(nodeId, l); return r && r->setNodeSidechain(l, source); }
-    bool dspGetNodeSidechain(int nodeId, int& out) const { int l; auto* r = rigOfNode(nodeId, l); return r && r->getNodeSidechain(l, out); }
+    bool dspGetNodeSidechain(int nodeId, int& out) const { int l; auto* r = rigOfNode(nodeId, l); return r && r->guitar().getNodeSidechain(l, out); }
     // ABI v33 introspection. Node-scoped, so no player argument: rigOfNode
     // resolves the seat from the id and REJECTS one past kMaxPlayers.
-    bool dspGetNodeTypeId(int nodeId, std::string& out) const { int l; auto* r = rigOfNode(nodeId, l); return r && r->getNodeTypeId(l, out); }
-    bool dspGetBypass(int nodeId, bool& out) const { int l; auto* r = rigOfNode(nodeId, l); return r && r->getBypass(l, out); }
+    bool dspGetNodeTypeId(int nodeId, std::string& out) const { int l; auto* r = rigOfNode(nodeId, l); return r && r->guitar().getNodeTypeId(l, out); }
+    bool dspGetBypass(int nodeId, bool& out) const { int l; auto* r = rigOfNode(nodeId, l); return r && r->guitar().getBypass(l, out); }
     bool dspSetParam(int nodeId, const char* paramId, float v) { int l; auto* r = rigOfNode(nodeId, l); return r && r->setParam(l, paramId, v); }
     bool dspGetParam(int nodeId, const char* paramId, float& out) const { int l; auto* r = rigOfNode(nodeId, l); return r && r->getParam(l, paramId, out); }
     bool dspSetStringParam(int nodeId, const char* paramId, const char* utf8) { int l; auto* r = rigOfNode(nodeId, l); return r && r->setStringParam(l, paramId, utf8); }
-    bool dspGetStringParam(int nodeId, const char* paramId, std::string& out) const { int l; auto* r = rigOfNode(nodeId, l); return r && r->getStringParam(l, paramId, out); }
-    int  dspNodeCount(int player) const { return validPlayer(player) ? dspRigs_[(size_t) player].nodeCount() : 0; }
+    bool dspGetStringParam(int nodeId, const char* paramId, std::string& out) const { int l; auto* r = rigOfNode(nodeId, l); return r && r->guitar().getStringParam(l, paramId, out); }
+    int  dspNodeCount(int player) const { return validPlayer(player) ? dspRigs_[(size_t) player].guitar().nodeCount() : 0; }
     int  dspGetNodeIds(int player, int* out, int capacity) const
     {
         if (! validPlayer(player)) return 0;
-        const int total = dspRigs_[(size_t) player].getNodeIds(out, capacity);
+        const int total = dspRigs_[(size_t) player].guitar().getNodeIds(out, capacity);
         // The chain speaks LOCAL ids; the ABI speaks engine-global ones.
         if (out != nullptr)
         {
@@ -3615,7 +3739,7 @@ public:
     bool dspBeginEdit(int player)  { return validPlayer(player) && dspRigs_[(size_t) player].beginEdit(); }
     bool dspCommitEdit(int player) { return validPlayer(player) && dspRigs_[(size_t) player].commitEdit(); }
     bool dspAbortEdit(int player)  { return validPlayer(player) && dspRigs_[(size_t) player].abortEdit(); }
-    bool dspEditing(int player) const { return validPlayer(player) && dspRigs_[(size_t) player].editing(); }
+    bool dspEditing(int player) const { return validPlayer(player) && dspRigs_[(size_t) player].guitar().editing(); }
     /// Ordering snapshots this seat's rig has published. Test hook for the RT
     /// gate (a preset swap inside a scope must cost a BOUNDED number of them).
     /// Idle sleep test hooks (native tests only; no ABI). `setRigIdleSleepForTest`
@@ -3649,7 +3773,7 @@ public:
 
     unsigned long dspPublishCountForTest(int player) const
     {
-        return validPlayer(player) ? dspRigs_[(size_t) player].publishCountForTest() : 0;
+        return validPlayer(player) ? dspRigs_[(size_t) player].guitar().publishCountForTest() : 0;
     }
 
     // ---- Per-node meters + latency (ABI v30) -------------------------------
@@ -3661,7 +3785,7 @@ public:
     }
     bool dspMetering(int player) const
     {
-        return validPlayer(player) && dspRigs_[(size_t) player].metering();
+        return validPlayer(player) && dspRigs_[(size_t) player].guitar().metering();
     }
     bool dspGetNodeMeter(int nodeId, float& inPeak, float& inRms,
                          float& outPeak, float& outRms) const
@@ -3676,7 +3800,7 @@ public:
     bool dspGetNodeLatency(int nodeId, int& out) const
     {
         int l; auto* r = rigOfNode(nodeId, l);
-        return r && r->getNodeLatency(l, out);
+        return r && r->guitar().getNodeLatency(l, out);
     }
     // ---- Branch delay compensation (ABI v34) -------------------------------
     // Chain-scoped, so per seat. ON by default; off restores the pre-v34 sum.
@@ -3686,7 +3810,7 @@ public:
     }
     bool dspBranchPdc(int player) const
     {
-        return validPlayer(player) && dspRigs_[(size_t) player].branchPdc();
+        return validPlayer(player) && dspRigs_[(size_t) player].guitar().branchPdc();
     }
 
     // ---- Spillover (ABI v37) -----------------------------------------------
@@ -3697,24 +3821,24 @@ public:
     }
     bool dspSpillover(int player) const
     {
-        return validPlayer(player) && dspRigs_[(size_t) player].spillover();
+        return validPlayer(player) && dspRigs_[(size_t) player].guitar().spillover();
     }
     /// Ringing tails; retires the finished ones first (message thread).
     int dspSpillTailCount(int player)
     {
         if (! validPlayer(player)) return -1;
         dspRigs_[(size_t) player].reapFinishedSpills();
-        return dspRigs_[(size_t) player].spillTailCount();
+        return dspRigs_[(size_t) player].guitar().spillTailCount();
     }
     /// Tails the seat still HOLDS (ringing or awaiting retirement). RT gate hook.
     int dspSpillSlotCountForTest(int player) const
     {
-        return validPlayer(player) ? dspRigs_[(size_t) player].spillSlotCountForTest() : -1;
+        return validPlayer(player) ? dspRigs_[(size_t) player].guitar().spillSlotCountForTest() : -1;
     }
 
     int dspChainLatency(int player) const
     {
-        return validPlayer(player) ? dspRigs_[(size_t) player].chainLatencySamples() : -1;
+        return validPlayer(player) ? dspRigs_[(size_t) player].guitar().chainLatencySamples() : -1;
     }
 
     /// Tells the seat's chain, on every way out of an offline pass, that its
@@ -3746,7 +3870,7 @@ public:
     void dspProcessOffline(int player, float* left, float* right, int numFrames, int sampleRate)
     {
         if (! validPlayer(player)) return;
-        auto& rig = dspRigs_[(size_t) player];
+        auto& rig = dspRigs_[(size_t) player].guitar();
         // Idle sleep: this pass moves the module state under a seat that may
         // be asleep on the device path, so it must wake and re-earn its hold.
         const OfflinePassNote offlineNote{ rig };
@@ -3825,8 +3949,8 @@ public:
 
         int l; auto* r = rigOfNode(ev.node_id, l);
         if (r == nullptr) return false;
-        if (std::strcmp(id, "bypass") == 0) return r->hasNode(l);
-        return r->hasParam(l, id);
+        if (std::strcmp(id, "bypass") == 0) return r->guitar().hasNode(l);
+        return r->guitar().hasParam(l, id);
     }
 
     /// The same offline render, with PARAMETER AUTOMATION (ABI v34).
@@ -3853,7 +3977,7 @@ public:
         if (! validPlayer(player) || interleaved == nullptr) return -1;
         if (channels < 1 || channels > 2 || numFrames <= 0) return -1;
 
-        auto& rig = dspRigs_[(size_t) player];
+        auto& rig = dspRigs_[(size_t) player].guitar();
         const OfflinePassNote offlineNote{ rig };   // idle sleep; see dspProcessOffline
         const double wanted = sampleRate > 0 ? (double) sampleRate : 48000.0;
         const bool   deviceLive = deviceSnapshot().open;
@@ -3960,7 +4084,7 @@ private:
     /// that chain. Returns nullptr for a negative id or a player index past
     /// kMaxPlayers — never clamps, because clamping would silently apply one
     /// seat's edit to another seat's rig.
-    dcrig::DspChain* rigOfNode(int nodeId, int& localOut) noexcept
+    dcrig::RigPair* rigOfNode(int nodeId, int& localOut) noexcept
     {
         if (nodeId < 0) return nullptr;
         const int p = nodeId / kPlayerNodeIdStride;
@@ -3968,18 +4092,21 @@ private:
         localOut = nodeId % kPlayerNodeIdStride;
         return &dspRigs_[(size_t) p];
     }
-    const dcrig::DspChain* rigOfNode(int nodeId, int& localOut) const noexcept
+    const dcrig::RigPair* rigOfNode(int nodeId, int& localOut) const noexcept
     {
         return const_cast<AudioEngine*>(this)->rigOfNode(nodeId, localOut);
     }
 
-    std::array<dcrig::DspChain, kMaxPlayers> dspRigs_;
+    std::array<dcrig::RigPair, kMaxPlayers> dspRigs_;
 
     // ---- Idle sleep (dsp/IdleSleep.h) --------------------------------------
     /// Per seat, AUDIO THREAD ONLY: the device callback owns every field, and
     /// prepareMasterBus resets them with no callback in flight. The offline
     /// renders never touch these.
     std::array<dcrig::RigIdleSleep, kMaxPlayers> rigIdle_{};
+    static constexpr double kRigPauseSeconds = 0.1;
+    /// When the device callback last ran each rig. Audio thread only.
+    std::array<std::chrono::steady_clock::time_point, kMaxPlayers> rigLastRun_{};
     /// Test hook, default ON (never exported, never off in the product): the
     /// RT gate's older scenarios pump silence for longer than the hold and
     /// would otherwise stop exercising the rig they exist to check.
@@ -4072,6 +4199,8 @@ public:
     /// Which Rubber Band engine this source's stretcher was built with. Test
     /// hook for the per-engine quality flag (see AudioEngine::setStretchFaster).
     bool stretcherUsedFasterForTest() const noexcept;
+    /// Test hook: false while a stem group stretches for this source.
+    bool holdsStretcherForTest() const noexcept;
     void setTempoFactor   (float factor);
     void setPitchSemitones(float semitones);
 
@@ -4117,6 +4246,15 @@ public:
     /// seekSeconds for AudioEngine::seekSources, which resets the stem group's
     /// stretcher itself. True when this source plays through that one.
     bool seekInGroup(double seconds);
+    /// For AudioEngine::joinStems: moves this source to where `song` is read, to the
+    /// sample, and starts it there with `play`.
+    void placeAt(const TransportSource& song, bool play);
+    /// For AudioEngine::bufferStems: whether this source is streamed and doesn't play yet.
+    bool readsAheadFirst() const noexcept { return streamBuffer_ != nullptr && ! transport_->isPlaying(); }
+    /// Waits until the streamed file is read far enough to play on from here. Control thread.
+    bool waitForReadAhead(int timeoutMs);
+    /// Whether the song has been read to its end.
+    bool isReadToTheEnd() const noexcept { return transport_ == nullptr || transport_->hasStreamFinished(); }
     /// Whether this source was made by `engine`.
     bool belongsTo(const AudioEngine& engine) const noexcept { return &engine_ == &engine; }
 
@@ -4133,10 +4271,10 @@ private:
     /// Decode the whole file into RAM and play from there. See the comment
     /// on wireReaderToTransport for why this is not merely an optimisation.
     bool tryPreloadIntoMemory(const preload::OpenAgain& openAgain);
-    /// Build streamBuffer_ + streamResampler_ over `input` for the device rate.
-    /// False (both null) when nothing converts or the ratio has no rational
-    /// form. Load thread.
-    bool tryWireStreamingResampler(juce::PositionableAudioSource& input);
+    /// Build streamResampler_ over streamBuffer_ for the device rate. False
+    /// (null) when nothing converts or the ratio has no rational form. Load
+    /// thread.
+    bool tryWireStreamingResampler();
     /// Tear the previous open all the way down: detach from the engine's mixer
     /// FIRST (it holds a raw pointer to panner_), then the chain, then the
     /// preload buffer and its budget reservation. Called before a re-open and
@@ -4162,7 +4300,7 @@ private:
     // Owned bytes for openMemory(); kept alive for the lifetime of the
     // reader because juce::MemoryInputStream does not copy.
     juce::MemoryBlock                                  memoryBytes_;
-    std::unique_ptr<juce::AudioTransportSource>        transport_;
+    std::unique_ptr<SongTransport>                     transport_;
     std::unique_ptr<class RubberBandAudioSource>       stretcher_;
     std::unique_ptr<class PanningAudioSource>          panner_;
     // `gain_` used to sit here: setVolume stored it and nothing ever read it.

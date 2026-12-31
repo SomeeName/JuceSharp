@@ -660,6 +660,37 @@ public sealed partial class JuceDspChain
     }
 
     /// <summary>
+    ///     ABI v58. A fade between two whole rigs, also when they have splits: open the lanes
+    ///     with the new nodes in lane 1, fade with <see cref="JuceDspLanes.New" />, then remove
+    ///     the old nodes and close the lanes in one <see cref="BeginEdit" />. A new engine starts
+    ///     with closed lanes (<c>dca_engine_dsp_set_lanes_for_player</c>).
+    /// </summary>
+    public void SetLanes(JuceDspLanes lanes)
+    {
+        var h = _engine.Acquire();
+        try
+        {
+            JuceAudioEngine.Check(NativeMethods.EngineDspSetLanesForPlayer(h, Player, (int)lanes),
+                "dca_engine_dsp_set_lanes_for_player");
+        }
+        finally { _engine.Release(); }
+    }
+
+    /// <summary>
+    ///     ABI v58. Puts a node into lane 0, where every new one is, or into lane 1
+    ///     (<c>dca_engine_dsp_set_node_lane</c>). See <see cref="SetLanes" />.
+    /// </summary>
+    public void SetNodeLane(int nodeId, int lane)
+    {
+        var h = _engine.Acquire();
+        try
+        {
+            JuceAudioEngine.Check(NativeMethods.EngineDspSetNodeLane(h, nodeId, lane), "dca_engine_dsp_set_node_lane");
+        }
+        finally { _engine.Release(); }
+    }
+
+    /// <summary>
     ///     ABI v37. SPILLOVER: when a structure change REMOVES an audible delay or
     ///     reverb (every catalogue entry whose category is <c>delay</c> or
     ///     <c>reverb</c>), its input ramps to silence in place and it rings on AFTER

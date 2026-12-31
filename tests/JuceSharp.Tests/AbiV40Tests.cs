@@ -66,11 +66,11 @@ public sealed class AbiV40Tests
     [Fact]
     public void TheStructLayouts_MatchTheHeader()
     {
-        Assert.Equal(112, Unsafe.SizeOf<NativeMethods.DcaChartSourceStatus>());
-        Assert.Equal(80, (int)Marshal.OffsetOf<NativeMethods.DcaChartSourceStatus>(nameof(NativeMethods.DcaChartSourceStatus.Model)));
-        Assert.Equal(92, (int)Marshal.OffsetOf<NativeMethods.DcaChartSourceStatus>(nameof(NativeMethods.DcaChartSourceStatus.Sampled)));
-        Assert.Equal(96, (int)Marshal.OffsetOf<NativeMethods.DcaChartSourceStatus>(nameof(NativeMethods.DcaChartSourceStatus.PackBytes)));
-        Assert.Equal(104, (int)Marshal.OffsetOf<NativeMethods.DcaChartSourceStatus>(nameof(NativeMethods.DcaChartSourceStatus.VoiceLoaded)));
+        Assert.Equal(112, Unsafe.SizeOf<DcaChartSourceStatus>());
+        Assert.Equal(80, (int)Marshal.OffsetOf<DcaChartSourceStatus>(nameof(DcaChartSourceStatus.Model)));
+        Assert.Equal(92, (int)Marshal.OffsetOf<DcaChartSourceStatus>(nameof(DcaChartSourceStatus.Sampled)));
+        Assert.Equal(96, (int)Marshal.OffsetOf<DcaChartSourceStatus>(nameof(DcaChartSourceStatus.PackBytes)));
+        Assert.Equal(104, (int)Marshal.OffsetOf<DcaChartSourceStatus>(nameof(DcaChartSourceStatus.VoiceLoaded)));
         Assert.Equal(48, Unsafe.SizeOf<NativeMethods.DcaChartModelInfo>());
         Assert.Equal(24, (int)Marshal.OffsetOf<NativeMethods.DcaChartModelInfo>(nameof(NativeMethods.DcaChartModelInfo.RecordedMask)));
         // The native side static_asserts the same two sizes.

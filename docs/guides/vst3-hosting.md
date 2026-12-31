@@ -162,8 +162,9 @@ All seven tokens are `key=value` and order-free. **The first four are required**
 `missing required arguments (shm/req/resp/pipe)` and exit with code **2** —
 and `pipe=` has no counterpart in the managed API at all: it is the control
 channel, a **named pipe you create before spawning the child**, carrying
-newline-delimited UTF-8 JSON operations (`ping`, `prepare`, `load` — which
-takes an optional `component` index for a multi-component bundle since ABI v33 —
+newline-delimited UTF-8 JSON operations (`ping`, `prepare`, `list`, `load` — which
+takes an optional `component` index for a multi-component bundle since ABI v33,
+or since ABI v59 the `plugin` id that `list` gives —
 `unload`, `bypass`, `reorder`, `loadInstrument`, `unloadInstrument`,
 `showEditor` / `hideEditor`, `getState`, `quit`). Audio never goes over it; audio is the shared-memory block.
 `sr` and `block` default to 44100 / 512 when omitted.
@@ -179,6 +180,18 @@ publishes `childState = kChildReady` once it is up, bumps `heartbeat` on every
 worker wakeup — a stalled heartbeat is how the parent notices a crash — and
 `prepareBlockFrames` / `prepareGeneration` are how a device reconfigure reaches
 a plugin that has already been prepared.
+
+`list` with a `path` answers with `plugins`: `index`, `id`, `name`, `vendor` and
+`instrument` for each plugin in the file. Save the `id`, because the order can change
+with an update. It runs the file's own code, which can crash or hang, so ask a child
+that hosts nothing else and give it a time limit. A `load` with a `plugin` id the file
+doesn't have fails with `"missing": true`; it never loads another one. The reply to a
+successful `load` names the loaded `plugin`.
+
+`latency` (in samples) comes with the reply to `load` and `setState`, together with the
+rate `sr` it is for. The reply to `prepare` has the instrument's `latency` and the
+`latencies` of all slots. When a plugin changes its latency later, the child sends the
+event `latencyChanged` with `slot`, `latency` and `sr`.
 
 Editor windows belong to the child process, and a plugin that crashes takes
 **only** the child down: the parent passes audio through dry and can respawn it.

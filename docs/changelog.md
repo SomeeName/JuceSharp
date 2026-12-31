@@ -7,6 +7,39 @@ The version lives in `Directory.Build.props` at the repository root (one
 it requires, because the managed wrapper demands exact equality and refuses a
 stale `juce_sharp.dll`.
 
+## 1.8.0 (2026-12-31)
+
+**ABI v59.**
+
+- **A plugin of a VST3 file by its id** - `dca_plugin_load_vst3_by_id` (and
+  `JuceAudioEngine.LoadPlugin(path, pluginId)`) loads a saved choice also after an update
+  changed the order in the file. `juce_vst_host.exe` has a new command `list` for the plugins of
+  a file, and `load` takes their id (DotCharter #2516).
+- **The sandbox child reports every change of a latency** - in the replies to `prepare` and
+  `setState`, and as the event `latencyChanged` (DotCharter #2517). Events no longer wait until
+  the parent sends its next command, which also stopped the plugin windows meanwhile.
+- **One rig fades into another without a gap, also with splits** -
+  `dca_engine_dsp_set_lanes_for_player` and `dca_engine_dsp_set_node_lane` (and
+  `JuceDspChain.SetLanes`, `SetNodeLane`) play two whole rigs side by side and fade between
+  them (DotCharter #2676).
+- **Stems join a playing song without a skip** - `dca_engine_join_stems` (and
+  `JuceAudioEngine.JoinStems`) starts them at the position a slowed or pitch-shifted song
+  has already been read to. The song isn't moved. It can be muted in the same step.
+  `dca_engine_buffer_stems` (`BufferStems`) lets stems that are streamed from disk read
+  enough first, so that they don't join with a gap (DotCharter #2657).
+- **A level for the guitar after the rig** - `dca_engine_set_guitar_gain` (and
+  `JuceAudioEngine.SetGuitarGain`) changes how loud the live guitar is without
+  changing its distortion. A chart sound in the same rig keeps its own level.
+  While it is on, the guitar's level works in front of the rig and does change the
+  distortion (DotCharter #2488).
+- **The stem group always uses the finer stretcher (R3)** - `SetStretchQuality` no longer
+  changes it. The song can be in the group with its stems, so only one stretcher works;
+  at 100 % the output stays the same to the bit. A source in the group no longer keeps a
+  stretcher of its own. A speed change with several stems no longer allocates on the
+  audio thread (DotCharter #2487).
+- **After a pause of the audio, `gain` and `namamp` start at their set gains** -
+  the first block used to start at the old one (DotCharter #2489).
+
 ## 1.7.0 (2026-12-26)
 
 **ABI v55.**

@@ -109,6 +109,122 @@ bounded and lossless; sustained back-pressure surfaces as `room == 0`, and the
 drop is accounted on the PRODUCER side (`dca_engine_get_midi_timing_stats`'
 `dropped`), which is where a diagnostician should look.
 
+## The stem group: one finer stretcher for song and stems (DotCharter #2487)
+
+No export changed.
+
+- **The song belongs in the group too,** from its opening on, also without stems. Then
+  only one stretcher works, song and stems keep the same phase, and stems can join and
+  leave without a gap in the slowed song.
+- **The group's stretcher is always R3 (Finer).** `dca_engine_set_stretch_quality` only
+  counts for sources with a stretcher of their own.
+- A source gives its own stretcher away when it joins (`prepareToPlay` while bypassed) and
+  gets a new one when it leaves.
+- Destroy a stem while it is grouped. Ungrouped first, it plays from the main mixer at
+  100 % until it is destroyed.
+- `StemGroupBus` sums the group. It adds the song (the source of the song clock) last,
+  because that gives the same bits at 100 % as a song outside of the group. It never
+  changes the size of its buffer in a block; `juce::MixerAudioSource` did that at the
+  first speed change with two or more stems.
+- Its lock (`stemGroupBusMutex`) takes the place of the one inside the JUCE mixer. Others
+  hold it only to swap a pointer or a few flags. A source that leaves waits for the running block.
+- `juce_sharp_stretch_callback_bench` prints the time per callback.
+- Evidence: `RtSongAndTheSameStemAreTwiceAsLoudAtEverySpeed`,
+  `RtSongInTheGroupPlaysTheSameBitsAtFullSpeed`,
+  `RtStemsJoinAndLeaveWithoutAGapInTheSlowedSong`, and the `*StemGroup` scenarios for the
+  playhead.
+
+## ABI v59 — a plugin of a VST3 file by its id (DotCharter #2516)
+
+- `dca_plugin_load_vst3_by_id` answers `DCA_ERR_NOT_FOUND` when the file has no plugin with the
+  id. It never loads another one.
+- The id is JUCE's `uniqueId` as eight hex digits (`src/Vst3PluginId.h`). The DLL and
+  `juce_vst_host.exe` share that header. Never change how it is made: hosts save it.
+- `juce_vst_host.exe` lists the plugins of a file (`list`). The DLL has no such export on purpose,
+  because reading a file runs its code, and that must not happen inside the app.
+- The child looks at each plugin's latency on its message thread every 250 ms. It doesn't listen
+  to the plugin, because a plugin may announce a change on the audio worker.
+- Its control pipe is overlapped. On a synchronous handle an event waited for the parent's next
+  command, because the reader was parked in `ReadFile`.
+- Tests: `AbiV59Tests`, `VstHostPluginListTests`, with `DcTestSuite.vst3` (target `dc_test_suite`).
+
+## ABI v58 — a fade between two rigs (DotCharter #2676)
+
+- `dca_engine_dsp_set_node_lane` and `dca_engine_dsp_set_lanes_for_player` play two whole rigs
+  side by side: both get the seat's input, and the output fades from one to the other within
+  10 ms. The weights add up to 1, so it is never louder than the louder one.
+- **The lanes play one after the other in the same callback.** So they share the scratch for
+  branches and dry signals, and each can have a split. Only one more buffer per channel is
+  needed, for the input and output of lane 1. `prepare()` allocates it.
+- **The state is part of the snapshot** (`Order::lanes`, `NodeRef::lane`). An edit scope
+  therefore removes the old nodes and closes the lanes in the same block. The first of its two
+  publications still has the lanes from before the scope.
+- While the lanes are closed, every published node is in lane 0 and the chain runs as before.
+- Branch compensation is worked out per lane (`recomputeBranchPdcLocked`,
+  `recomputeLanePdcRt`). The chain latency is the one of the lane that is heard.
+- Spillover works as before: a delay that is removed rings behind the mix.
+- A new engine starts closed, and the host builds only the new rig there. A device change
+  keeps the lanes. A block that is too long for the scratch plays only the lane that is heard.
+- Evidence: `RtRigsWithSplitsFadeWithoutAGap` changes rigs with and without splits while the
+  callback runs. `AbiV58Tests` compares the bits before and after the fade.
+
+## ABI v57 — stems join without a skip (DotCharter #2657)
+
+- `dca_engine_join_stems(engine, song, stems, count, play, mute_song)` lets stems join a
+  song that plays or is paused. At another speed or pitch the group's stretcher has been
+  fed ahead of what is heard. The stems start at that position. The song doesn't move and
+  the stretcher isn't reset, so the song clock and the playhead go on as before.
+- **Neither side waits for a move.** `StemGroupBus::join` leaves the stems out, reads the
+  song's position, places them there, and lets them in only when the group wasn't read
+  meanwhile. Otherwise it tries again. It holds the lock of the callback only for the
+  comparison. After 100 tries it would place them under that lock.
+- **A read position isn't the position of the next output.** JUCE's resampler in the
+  transport keeps three frames back, also at the same rate. `SongTransport` counts them.
+  Without that the stems are three samples late. A song that was read to its end
+  is over, so there they don't count (#2687).
+- With `mute_song` the song goes silent in the same step. It fades out over one block and
+  the stems fade in, so the same music doesn't change its level.
+- **A streamed stem needs `dca_engine_buffer_stems` right before the join.** It is read from
+  disk because it didn't fit into the preload budget, and is silent until its read-ahead has
+  the new position. The call moves such stems along with the song until half of the
+  read-ahead is filled, or the time is up. It isn't part of the join, so that a host can
+  wait without its transport lock. The read-ahead belongs to `TransportSource`, not to
+  JUCE's transport, which doesn't tell how full it is.
+- Evidence: `RtStemsJoinASongWithoutASkipAtEverySpeed` compares bits at 25 to 150 %, with a
+  pitch shift and with speed changes. In `RtStemsJoinBetweenTwoBlocks` blocks run during
+  the join. `RtStreamedStemsJoinOnceTheyHaveReadAhead`,
+  `RtStemsWithAnotherSampleRateJoinTheSong` and `RtAStemThatHasEndedJoinsAsSilence` cover
+  the other kinds of stems. `AbiV57Tests` pins the exports, the refusals and the positions.
+
+## ABI v56 — the guitar's level after the rig (DotCharter #2488)
+
+- `dca_engine_set_guitar_gain(engine, gain)` is the guitar fader, 0 to 4, for all
+  seats. It works after the rig, the plugins and the EQ, together with the monitor
+  gain, so it doesn't change the distortion. `dca_engine_set_input_gain` stays in
+  front of the rig.
+- **A chart sound has a rig of its own** (DotCharter #2703), so neither level changes
+  a distortion. `RigPair` (`dsp/RigPair.h`) holds both chains of a seat. The second one is
+  built when a chart source or the routed instrument is first switched on for the seat.
+  It has the same nodes with the same ids, every edit goes to both, and the meters show
+  the louder one. It rests 10 seconds after its last input. If the guitar is muted or
+  missing for that long while a chart sound plays, the guitar's rig isn't run either.
+  Neural captures load in the background and pass the sound through until then. So the
+  chart sound stays in the guitar's rig until the second one has loaded, and a node's
+  `loading` parameter is 1 until both rigs have its capture.
+- **Stages that exist once hear the sum:** input plugins, the sandbox and the external
+  insert. `SharedLevel` (`SeatLevels.h`) puts the loudest sound's level behind them and
+  the distance of the others in front. A sound counts until it was silent for 3 seconds.
+- At 0 the guitar rig's input is closed too, one block later. Its echoes end, and it may rest.
+- The app sends the level again to a new engine. A device change keeps it.
+- **After a pause every gain starts at its set value** (DotCharter #2489). If the
+  device callback hasn't run a rig for 100 ms (and two blocks), `DspModule::startAtTargets`
+  tells the modules. `gain` and `namamp` skip their ramp then. Otherwise the first
+  block would start at the old level. Offline renders don't have this rule.
+- Evidence: `RtGuitarGainIsAfterTheRig`, `RtGuitarGainLeavesTheChartSoundAlone`,
+  `RtGainsNeverReachTheCapture`, `RtGainStartsAtTheNewValueAfterAPause`,
+  `RtMutedGuitarFollowsTheMonitor`, `RtChartEchoesRingOutBehindAMutedGuitar`,
+  `aPauseEndsAtTheNewLevel` in `nam_lifetime.cpp`, `AbiV56Tests`.
+
 ## ABI v55 — several sources seek in one step (DotCharter #2198)
 
 - `dca_engine_seek_sources(engine, sources, count, seconds, play)` moves all
@@ -1996,7 +2112,7 @@ by a bug report:
   `TransportSource` survives as an object but is detached from the mixer
   forever, so a stop/start cycle used to play silence while `dca_engine_start`
   returned `DCA_OK`. Blind re-attachment is NOT the fix: a stem-grouped
-  source's `sourceForMixer()` belongs to `stemSubMixer_`, not `mixer_`, so
+  source's `sourceForMixer()` belongs to `stemBus_`, not `mixer_`, so
   re-adding the saved set would double-route exactly the grouped sources. So
   `start()` now returns an error once a `stop()` has stopped the engine
   (`stoppedAfterStart_`): `dca_engine_start` answers `DCA_ERR_DEVICE` with the

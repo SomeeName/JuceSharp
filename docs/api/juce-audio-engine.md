@@ -77,6 +77,7 @@ For a device that may be offline or absent, prefer
 | `void SetMasterGain(float gain)` | Master output gain (linear, ramped). |
 | `void SetMonitorGain(float gain)` | Dry input monitor gain (linear, ramped). |
 | `void SetInputGain(float gain)` | Pre-chain input trim (linear, ramped). |
+| `void SetGuitarGain(float gain)` | Level of the live guitar after the rig (0 to 4, ramped). |
 | `void SetHighPass(float freqHz, float q)` | Master high-pass; `freq <= 0` disables. |
 | `void SetLowPass(float freqHz, float q)` | Master low-pass. |
 | `void SetBandPass(float freqHz, float q)` | Master band-pass. |
@@ -166,7 +167,9 @@ Six bands, all off at engine start.
 | --- | --- |
 | `JuceAudioSource OpenFile(string path)` | Open a decodable file. |
 | `unsafe JuceAudioSource OpenMemory(ReadOnlySpan<byte> bytes, string? formatHint = null)` | Open an in-memory blob. |
-| `void SetStretchQuality(bool faster)` | `false` = R3 (Finer), `true` = R2 (Faster). Only affects sources opened **after** the call. |
+| `void SetStretchQuality(bool faster)` | `false` = R3 (Finer), `true` = R2 (Faster). Only affects sources opened **after** the call, never the stem group (always R3). |
+| `void JoinStems(song, stems, bool play, bool muteSong)` | Stems join a playing or paused song without moving it, also at another speed. |
+| `bool BufferStems(song, stems, TimeSpan timeout)` | Call it right before `JoinStems`: waits until streamed stems have read enough. False when the time was up. |
 | `float StemGroupTempo { get; set; }` | Tempo on the shared stem-group stretcher. |
 | `float StemGroupPitchSemitones { get; set; }` | Pitch on the shared stem-group stretcher. |
 

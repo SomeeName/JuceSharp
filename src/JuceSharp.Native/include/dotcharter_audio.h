@@ -230,7 +230,17 @@ extern "C" {
 // signature changed.
 // v55: move a song and its stems in one step (DotCharter #2198):
 // dca_engine_seek_sources. One additive export; no struct or signature changed.
-#define DCA_ABI_VERSION 55
+// v56: the guitar's level after the rig (DotCharter #2488):
+// dca_engine_set_guitar_gain. One additive export; no struct or signature changed.
+// v57: stems join a playing song without a skip (DotCharter #2657):
+// dca_engine_join_stems and dca_engine_buffer_stems. Two additive exports; no struct or
+// signature changed.
+// v58: a fade between two whole rigs (DotCharter #2676): dca_engine_dsp_set_node_lane,
+// dca_engine_dsp_set_lanes_for_player and the DCA_DSP_LANES_* values. Two additive
+// exports; no struct or signature changed.
+// v59: load a plugin of a VST3 file by its id (DotCharter #2516):
+// dca_plugin_load_vst3_by_id. One additive export; no struct or signature changed.
+#define DCA_ABI_VERSION 59
 
 // ---- Per-player live-input rigs (ABI v28) ---------------------------------
 // The engine hosts DCA_MAX_PLAYERS independent live-input rigs ("seats"). Each
@@ -490,6 +500,19 @@ DCA_API dca_status DCA_CALL dca_engine_set_device_type(
 // ---- Live input monitoring ------------------------------------------------
 DCA_API dca_status DCA_CALL dca_engine_set_monitor_gain (dca_engine_t engine, float linear_gain);
 DCA_API dca_status DCA_CALL dca_engine_set_input_gain   (dca_engine_t engine, float linear_gain);
+
+// The level of the live guitar AFTER the rig (ABI v56), for all seats. The input
+// gain above is before the rig and changes how hard it drives an amp; this one only
+// changes the loudness. 1.0 (the default) is unity, 0.0 mutes.
+//   * A chart source or the routed instrument has a rig and a level of its own.
+//     Input plugins, the sandbox and an external insert hear both: there, the
+//     quieter of the two is turned down in front, by its distance to the louder.
+//   * Detection and every other reader of the captured input never hear it.
+//   * Survives a device change; a NEW engine starts at 1.0.
+//   * linear_gain outside 0..4 or not finite, or a NULL handle: DCA_ERR_INVALID_ARG,
+//     and nothing changes.
+// Thread: any. Ramped across the next block.
+DCA_API dca_status DCA_CALL dca_engine_set_guitar_gain(dca_engine_t engine, float linear_gain);
 DCA_API dca_status DCA_CALL dca_engine_get_input_peak   (dca_engine_t engine, float* out_peak);
 /* ABI v17: digital drop-tune pedal. Shifts the live input by `semitones`
  * (negative = drop) BEFORE the capture ring and the input VST chain, so
@@ -901,8 +924,8 @@ DCA_API dca_status DCA_CALL dca_engine_chart_source_set_voice_for_player(dca_eng
                                                                          int32_t voice);
 // gain_linear in [0, 4] (1 at engine start), offset_seconds in [-2, +2]
 // (0 at engine start; positive = every note sounds later), mode DCA_CHART_SOURCE_*.
-// While the source is playing, gain above unity boosts the seat's monitor mix
-// after the rig and the chart enters the rig at unity.
+// The gain works behind the rig, so it doesn't change the distortion. See
+// dca_engine_set_guitar_gain for the stages behind the rig.
 // Out-of-range values are REJECTED, never clamped.
 DCA_API dca_status DCA_CALL dca_engine_chart_source_set_params_for_player(dca_engine_t engine,
                                                                           int32_t player,
@@ -1012,8 +1035,7 @@ DCA_API dca_status DCA_CALL dca_engine_get_instrument_route(dca_engine_t engine,
 // into every seat it names, after that seat's capture ring (detection never
 // hears it). A bit naming a seat that is not live this block is skipped. A
 // generator entering N live seats enters each at 1/N, so the master hears the
-// level of the one-seat route (a gain above unity still boosts each target
-// seat's monitor, #753).
+// level of the one-seat route.
 // Neither is kept across a rebuild: the host replays both. Control thread for
 // the setters, any non-audio thread for the getters.
 //
@@ -1648,6 +1670,28 @@ DCA_API dca_status DCA_CALL dca_engine_dsp_get_branch_pdc_for_player(dca_engine_
 DCA_API dca_status DCA_CALL dca_engine_dsp_set_branch_pdc(dca_engine_t engine, int32_t enabled);
 DCA_API dca_status DCA_CALL dca_engine_dsp_get_branch_pdc(dca_engine_t engine, int32_t* out_enabled);
 
+// ---- Lanes (ABI v58) -------------------------------------------------------
+// A fade between two whole rigs, each with splits of its own. While the lanes
+// are open, both get the same input and only one is heard. To change a tone:
+//   1. add the new nodes bypassed, and let their files load
+//   2. in one edit scope: put them into lane 1, switch them on, DCA_DSP_LANES_OLD
+//   3. when they have settled: DCA_DSP_LANES_NEW, which fades within 10 ms
+//   4. in one edit scope: remove the old nodes, DCA_DSP_LANES_CLOSED
+// The output is a mix of the two whose weights add up to 1. Both rigs cost CPU
+// until step 4. The chain latency is the one of the lane that is heard.
+#define DCA_DSP_LANES_CLOSED 0  // one rig. Puts every node back into lane 0.
+#define DCA_DSP_LANES_OLD    1  // both play, lane 0 is heard
+#define DCA_DSP_LANES_NEW    2  // both play, lane 1 is heard
+
+// Lane 0 (where every new node is) or 1. Without a fade, and only of use while
+// the lanes are open. Message thread. DCA_ERR_INVALID_ARG for a NULL handle, an
+// unknown node or another lane.
+DCA_API dca_status DCA_CALL dca_engine_dsp_set_node_lane(dca_engine_t engine, int32_t node_id, int32_t lane);
+// One of DCA_DSP_LANES_*. Message thread. A new engine and dca_engine_dsp_clear
+// start closed, a device change keeps the lanes. DCA_ERR_INVALID_ARG for a NULL
+// handle, a seat out of range or another value.
+DCA_API dca_status DCA_CALL dca_engine_dsp_set_lanes_for_player(dca_engine_t engine, int32_t player, int32_t lanes);
+
 // ---- Spillover (ABI v37) ---------------------------------------------------
 // When a structure change REMOVES a time-based module — every catalogue entry
 // whose dca_dsp_module_type_category is "delay" or "reverb" — while it is
@@ -2107,9 +2151,9 @@ DCA_API dca_status DCA_CALL dca_source_set_pitch_semitones (dca_source_t source,
 
 // Toggle the Rubber Band engine quality FOR THIS ENGINE. quality=0 selects the
 // default high-fidelity R3 (Finer) engine; quality=1 selects the lighter
-// R2 (Faster) engine. The host flips this to 1 while stems are loaded so
-// 5+ concurrent stretchers fit inside the audio thread's budget. Only
-// affects sources opened (and prepareToPlay'd) AFTER the call.
+// R2 (Faster) engine, for a host that plays several sources with a stretcher
+// each. The shared stretcher of the stem group is always R3. Only affects
+// sources opened (and prepareToPlay'd) AFTER the call.
 //
 // PER ENGINE, and this comment said "globally" until it was corrected. It WAS a
 // process global (RubberBandAudioSource's g_engineQuality): the export took a
@@ -2121,8 +2165,10 @@ DCA_API dca_status DCA_CALL dca_source_set_pitch_semitones (dca_source_t source,
 DCA_API dca_status DCA_CALL dca_engine_set_stretch_quality(dca_engine_t engine, int32_t quality);
 
 // --- Stem group (shared stretcher) ---------------------------------------
+// Also the song itself belongs in the group: one stretcher then works on all of
+// them, and at 100 % the output stays the same to the bit.
 // Flag a source as belonging to the engine's single shared "stem group".
-// Grouped sources have their own Rubber Band stretcher bypassed; their
+// Grouped sources have no Rubber Band stretcher of their own; their
 // post-gain post-pan output is summed into a single bus and time-stretched
 // / pitch-shifted by ONE shared stretcher. Use for stem mixers (vocals /
 // drums / bass / etc decomposed from the same recording) to avoid the
@@ -2164,6 +2210,13 @@ DCA_API dca_status DCA_CALL dca_plugin_count_vst3_components(const char* path, i
 DCA_API dca_status DCA_CALL dca_plugin_load_vst3_component(dca_engine_t engine, const char* path,
                                                            int32_t component_index,
                                                            dca_plugin_t* out_plugin);
+// ABI v59: the same by the plugin's id, for a saved choice, because the order in a file can
+// change with an update. The id is what juce_vst_host.exe's `list` command reports: eight hex
+// digits (upper or lower case). DCA_ERR_NOT_FOUND when the file has no plugin with this id; no
+// other one is loaded instead. DCA_ERR_INVALID_ARG for a NULL or empty argument.
+// *out_plugin is nulled first. Message-thread work like every load.
+DCA_API dca_status DCA_CALL dca_plugin_load_vst3_by_id(dca_engine_t engine, const char* path,
+                                                       const char* plugin_id, dca_plugin_t* out_plugin);
 DCA_API dca_status DCA_CALL dca_plugin_unload           (dca_plugin_t plugin);
 DCA_API dca_status DCA_CALL dca_plugin_attach_to_input  (dca_plugin_t plugin);
 // ABI v28: attach to ONE SEAT's input chain (see the per-player block at the
@@ -2215,8 +2268,7 @@ DCA_API dca_status DCA_CALL dca_plugin_set_editor_closed_callback(dca_plugin_t p
 DCA_API dca_status DCA_CALL dca_plugin_attach_to_instrument  (dca_plugin_t plugin);
 DCA_API dca_status DCA_CALL dca_plugin_detach_from_instrument(dca_plugin_t plugin);
 DCA_API dca_status DCA_CALL dca_engine_send_midi_short       (dca_engine_t engine, uint8_t status, uint8_t data1, uint8_t data2);
-// Gain above unity on a routed instrument boosts the seat's monitor mix after
-// the rig and the instrument enters the rig at unity.
+// On a routed instrument, the gain works behind the rig.
 DCA_API dca_status DCA_CALL dca_engine_set_instrument_gain   (dca_engine_t engine, float linear_gain);
 
 // ---- Out-of-process VST bridge (ABI v19) ---------------------------------
@@ -2305,6 +2357,30 @@ DCA_API dca_status DCA_CALL dca_source_get_stretcher_latency_samples(dca_source_
 // DCA_ERR_INVALID_ARG, and then no source has moved.
 DCA_API dca_status DCA_CALL dca_engine_seek_sources(dca_engine_t engine, const dca_source_t* sources, int32_t count,
                                                     double seconds, int32_t play);
+
+// ABI v57 (DotCharter #2657): lets `count` newly opened stems join `song` where it is,
+// without moving the song. At another speed or pitch the song has been read ahead of
+// what is heard, and the stems go to that position, to the sample and between two audio
+// blocks. So nothing is skipped or heard twice.
+// `play` not 0 starts them there; with 0 they only take the position. `mute_song` not 0
+// sets the song's volume to 0 in the same step, and the stems fade in while it fades out
+// (one block).
+// All sources must be in the stem group (dca_source_set_stem_grouped). The audio thread
+// never waits for this call. Not on the audio thread. A NULL engine, song, array or stem,
+// a source of another engine or outside of the group, the song among the stems, or
+// count < 1 -> DCA_ERR_INVALID_ARG, and then nothing has changed.
+DCA_API dca_status DCA_CALL dca_engine_join_stems(dca_engine_t engine, dca_source_t song, const dca_source_t* stems,
+                                                  int32_t count, int32_t play, int32_t mute_song);
+
+// ABI v57 (DotCharter #2657): call it right before dca_engine_join_stems. Stems that are
+// streamed, because they don't fit into the preload budget, first have to read from the
+// position of the song on, or they join with a short silence. This waits until all of them
+// have, for at most `timeout_ms`, while the song plays on. `*out_ready` becomes 1, or 0 when
+// the time was up; they can join then too. Returns at once when nothing is streamed.
+// The arguments and errors are those of dca_engine_join_stems, and out_ready may not be NULL.
+// The audio thread never waits for this call. Not on the audio thread.
+DCA_API dca_status DCA_CALL dca_engine_buffer_stems(dca_engine_t engine, dca_source_t song, const dca_source_t* stems,
+                                                    int32_t count, int32_t timeout_ms, int32_t* out_ready);
 
 // ---- VST3 plugin parameters (ABI v4) -------------------------------------
 // Hosted parameter accessors. Use the two-call pattern for the info string.

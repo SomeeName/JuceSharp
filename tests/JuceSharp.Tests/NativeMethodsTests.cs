@@ -58,6 +58,7 @@ public sealed class NativeMethodsTests
     [InlineData(nameof(NativeMethods.DspModuleTypeCategory), "dca_dsp_module_type_category")]
     [InlineData(nameof(NativeMethods.PluginCountVst3Components), "dca_plugin_count_vst3_components")]
     [InlineData(nameof(NativeMethods.PluginLoadVst3Component), "dca_plugin_load_vst3_component")]
+    [InlineData(nameof(NativeMethods.PluginLoadVst3ById), "dca_plugin_load_vst3_by_id")]
     public void EveryAbiV33Export_HasABindingNamedAfterIt(string member, string entryPoint)
     {
         var m = typeof(NativeMethods).GetMethod(member, BindingFlags.NonPublic | BindingFlags.Static);
@@ -199,6 +200,14 @@ public sealed class NativeMethodsTests
     [InlineData(nameof(NativeMethods.SourceGetStretcherLatencySamples), "dca_source_get_stretcher_latency_samples")]
     // v55: a song and its stems in one step
     [InlineData(nameof(NativeMethods.EngineSeekSources), "dca_engine_seek_sources")]
+    // v56: the guitar's level after the rig
+    [InlineData(nameof(NativeMethods.EngineSetGuitarGain), "dca_engine_set_guitar_gain")]
+    // v57: stems join the playing song
+    [InlineData(nameof(NativeMethods.EngineJoinStems), "dca_engine_join_stems")]
+    [InlineData(nameof(NativeMethods.EngineBufferStems), "dca_engine_buffer_stems")]
+    // v58: a fade between two rigs
+    [InlineData(nameof(NativeMethods.EngineDspSetNodeLane), "dca_engine_dsp_set_node_lane")]
+    [InlineData(nameof(NativeMethods.EngineDspSetLanesForPlayer), "dca_engine_dsp_set_lanes_for_player")]
     public void EveryEngineWaveAndV35Export_HasABindingNamedAfterIt(string member, string entryPoint)
     {
         var m = typeof(NativeMethods).GetMethod(member, BindingFlags.NonPublic | BindingFlags.Static);

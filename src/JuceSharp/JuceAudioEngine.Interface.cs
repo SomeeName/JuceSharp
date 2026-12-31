@@ -26,6 +26,8 @@ public sealed partial class JuceAudioEngine : IJuceAudioEngine
     IJuceAudioPlugin IJuceAudioEngine.LoadPlugin(string path, int componentIndex)
         => LoadPlugin(path, componentIndex);
 
+    IJuceAudioPlugin IJuceAudioEngine.LoadPlugin(string path, string pluginId) => LoadPlugin(path, pluginId);
+
     IJuceMidiInput IJuceAudioEngine.OpenMidiInput(int deviceIndex, Action<JuceMidiMessage> handler)
         => OpenMidiInput(deviceIndex, handler);
 

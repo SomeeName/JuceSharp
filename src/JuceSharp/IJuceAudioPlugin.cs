@@ -17,6 +17,9 @@ public interface IJuceAudioPlugin : IDisposable
     /// <inheritdoc cref="JuceAudioPlugin.Path" />
     string Path { get; }
 
+    /// <inheritdoc cref="JuceAudioPlugin.PluginId" />
+    string? PluginId => null;
+
     /// <inheritdoc cref="JuceAudioPlugin.IsDisposed" />
     bool IsDisposed { get; }
 

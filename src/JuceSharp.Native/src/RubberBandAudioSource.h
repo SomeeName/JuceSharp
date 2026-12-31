@@ -92,6 +92,11 @@ public:
     bool preparedWithFasterEngineForTest() const noexcept
     { return preparedFaster_; }
 
+    /// Test hook: whether there is a stretcher at all. No block may be running.
+    bool holdsStretcherForTest() const noexcept { return stretcher_ != nullptr; }
+    /// Test hook: how many stretchers were built so far.
+    int buildsForTest() const noexcept { return builds_; }
+
     /// Most recently applied user tempo factor (1.0 = normal speed).
     float currentTempoFactor() const noexcept { return tempoFactor_.load(std::memory_order_relaxed); }
 
@@ -112,7 +117,8 @@ public:
     /// gain but must NOT apply per-source time stretching.
     /// CONTROL THREAD: it also resets the stretcher (see repositionInner) —
     /// whatever it held stops being the song's continuation once the inner
-    /// plays on without it.
+    /// plays on without it. A prepareToPlay while bypassed releases the
+    /// stretcher, one while not bypassed builds it again.
     void setBypass(bool bypassed);
 
     /// CONTROL THREAD, before anything plays this source: the gate that leaves it
@@ -156,6 +162,7 @@ private:
     /// The owning engine's quality flag; see the constructor.
     const std::atomic<int>*                       engineQuality_ = nullptr;
     bool                                          preparedFaster_ = false;
+    int                                           builds_ = 0;   ///< under stretcherMutex_
 
     /// No rate conversion, speed or pitch change is set.
     bool atUnity() const noexcept;
@@ -195,6 +202,8 @@ private:
     /// Back to a clean stretcher (nothing pushed since). Caller holds the
     /// lock. NEVER on the audio thread — see repositionInner.
     void resetStretcherLocked();
+    /// Frees the stretcher and its buffers. Caller holds the lock.
+    void releaseStretcherLocked();
     int  pullBlockSize() const noexcept;
 
     /// True once the stretcher has consumed the inner since its last reset.

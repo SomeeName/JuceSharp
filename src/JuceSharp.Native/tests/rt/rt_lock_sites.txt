@@ -78,4 +78,5 @@ inputChainProcessMutex           # VST3 input-chain detach barrier (AudioEngine.
 instrumentMutex                  # VSTi slot detach barrier (AudioEngine.cpp)
 remoteBridgeMutex/process        # sandbox round trip, input leg (AudioEngine.h)
 remoteBridgeMutex/instrument     # sandbox round trip, instrument leg (AudioEngine.h)
+stemGroupBusMutex                # sources of the stem group (StemGroupBus.h), in place of the lock in juce::MixerAudioSource
 stretcherMutex                   # per-source Rubber Band guard (RubberBandAudioSource.cpp)

@@ -236,6 +236,22 @@ public:
         kSidechainSongMix   = 2  ///< the song / master mix, handed in by the engine
     };
 
+    /// Two tones side by side while a host switches from one to the other (ABI v58).
+    enum Lanes
+    {
+        kLanesClosed = 0, ///< one chain, as always
+        kLanesOld    = 1, ///< both lanes play, lane 0 is heard
+        kLanesNew    = 2  ///< both lanes play, lane 1 is heard
+    };
+
+    /// `opening` counts how often the lanes were opened. The audio thread can miss
+    /// that they were closed in between, so it starts the mix again for each number.
+    struct LaneState
+    {
+        int      state   = kLanesClosed; ///< one of Lanes
+        unsigned opening = 0;
+    };
+
     struct NodeRef
     {
         DspModule*      module;
@@ -252,9 +268,14 @@ public:
         // the chain walk and processed on silence after it (owned by tailPool_).
         bool            spilling = false;
         SpillTail*      spill    = nullptr;
+        int             lane     = 0;   // v58; always 0 while the lanes are closed
     };
 
-    using Order = std::vector<NodeRef>;
+    /// The lanes are part of the snapshot, so they open and close together with the nodes.
+    struct Order : std::vector<NodeRef>
+    {
+        LaneState lanes;
+    };
 
 private:
     /// The three per-node facts the audio thread reads out of a published
@@ -262,7 +283,7 @@ private:
     /// here, ahead of every member function, because publishListLocked names
     /// NodeFlags and abortEditLocked names Slot in a SIGNATURE — the class is
     /// complete inside a member function BODY but not in a declaration.
-    struct NodeFlags { bool bypassed; int branch; int sidechain; };
+    struct NodeFlags { bool bypassed; int branch; int sidechain; int lane; };
 
     struct Slot
     {
@@ -280,6 +301,8 @@ private:
         // v37: a remove decided this node spills (see SpillTail); published as
         // NodeRef::spilling until the remove moves it into spills_.
         bool                       spilling = false;
+        int                        lane = 0;     // v58
+        int                        liveLane = 0; // the lane in the published order
     };
 
     /// A removed node that is ringing out as a post-chain tail (v37).
@@ -417,6 +440,12 @@ public:
         dryPtrs_.resize((size_t) numChannels_);
         for (int c = 0; c < numChannels_; ++c)
             dryPtrs_[(size_t) c] = dryData_.data() + (size_t) c * maxBlock_;
+        // The second lane of a tone switch (v58). It walks after the first one,
+        // so both use the same branch and dry scratch.
+        laneData_.assign((size_t) numChannels_ * maxBlock_, 0.0f);
+        lanePtrs_.resize((size_t) numChannels_);
+        for (int c = 0; c < numChannels_; ++c)
+            lanePtrs_[(size_t) c] = laneData_.data() + (size_t) c * maxBlock_;
         // Sidechain key: the chain's INPUT block, kept for the whole pass so a
         // node late in the chain can key off the dry pick. Allocated HERE only,
         // like every other audio-thread buffer, and sized for the worst case
@@ -464,6 +493,19 @@ public:
         // and a re-prepared rig is a changed rig — wake a sleeping seat.
         publishIdleHoldLocked();
         rtEditGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    /// The id of the next node, for a chain that copies another one (RigPair.h).
+    void setNextNodeId(int id)
+    {
+        std::lock_guard<std::mutex> lock(writeMutex_);
+        nextId_ = std::max(nextId_, id);
+    }
+
+    bool lanesOpen() const
+    {
+        std::lock_guard<std::mutex> lock(writeMutex_);
+        return lanes_.state != kLanesClosed;
     }
 
     // Add a module (already constructed) at the end. Returns the new node id.
@@ -643,6 +685,38 @@ public:
         if (it == modules_.end()) return false;
         it->second.branch = branch;
         if (wasLive) restoreLiveIfUntouchedLocked(nodeId, seq);
+        publishLocked();
+        return true;
+    }
+
+    // ---- Lanes (ABI v58) ---------------------------------------------------
+
+    /// Which of the two lanes a node plays in. A new node is in lane 0. Nothing
+    /// is faded, so set it in the edit scope that opens the lanes.
+    bool setNodeLane(int nodeId, int lane)
+    {
+        if (lane != 0 && lane != 1) return false;
+        std::lock_guard<std::mutex> lock(writeMutex_);
+        auto it = modules_.find(nodeId);
+        if (it == modules_.end()) return false;
+        it->second.lane = lane;
+        publishLocked();
+        return true;
+    }
+
+    /// One of Lanes. Between kLanesOld and kLanesNew the output fades over
+    /// kFadeSeconds. Each lane has splits of its own and gets the same input.
+    /// Closing puts every node into lane 0, at once: remove the nodes of the
+    /// lane that isn't heard in the same edit scope.
+    bool setLanes(int lanes)
+    {
+        if (lanes < kLanesClosed || lanes > kLanesNew) return false;
+        std::lock_guard<std::mutex> lock(writeMutex_);
+        if (lanes == kLanesClosed)
+            for (auto& kv : modules_) kv.second.lane = 0;
+        else if (lanes_.state == kLanesClosed)
+            ++lanes_.opening;
+        lanes_.state = lanes;
         publishLocked();
         return true;
     }
@@ -914,6 +988,22 @@ public:
             && ! rtSidechainSong_.load(std::memory_order_relaxed);
     }
 
+    /// Audio thread: a module still passes the sound through until it has loaded.
+    bool loadingRt() noexcept
+    {
+        // The lock first, then the snapshot, as in process().
+        DCA_RT_LOCK_GUARD(processMutex_, "dspChain/processMutex");
+        const auto snap = std::atomic_load_explicit(&order_, std::memory_order_acquire);
+        if (snap)
+            for (const auto& n : *snap)
+                if (n.module != nullptr && n.module->loading()) return true;
+        return false;
+    }
+
+    /// Audio thread, before process(): the next block follows a pause of the
+    /// audio (or of this rig), so every module starts at its set gain.
+    void startAtTargetsRt() noexcept { rtStartAtTargets_ = true; }
+
     // Copies current node ids (chain order) into out. Returns the count.
     int getNodeIds(int* out, int capacity) const
     {
@@ -933,6 +1023,7 @@ public:
         std::vector<Slot> doomed; // destroyed after writeMutex_ is released
         {
             std::lock_guard<std::mutex> lock(writeMutex_);
+            lanes_.state = kLanesClosed;
             if (editing_)
             {
                 // Shadow clear: every node becomes a pending removal, so a
@@ -1039,10 +1130,11 @@ public:
             }
             editing_ = true;
             preEditOrder_ = idOrder_;
+            preEditLanes_ = lanes_;
             preEditFlags_.clear();
             for (const auto& kv : modules_)
                 preEditFlags_[kv.first] = NodeFlags{ kv.second.bypassed, kv.second.branch,
-                                                     kv.second.sidechain };
+                                                     kv.second.sidechain, kv.second.lane };
             editAdded_.clear();
             editRemoved_.clear();
         }
@@ -1167,7 +1259,7 @@ public:
                     // so they take their LIVE slot state (absent from the
                     // pre-edit snapshot by construction).
                 }
-                publishListLocked(transitional, &transitionalFlags);
+                publishListLocked(transitional, preEditLanes_, &transitionalFlags);
             }
         }
         waitForFades(waitFor);
@@ -1187,7 +1279,7 @@ public:
             editAdded_.clear();
             preEditOrder_.clear();
             preEditFlags_.clear();
-            publishListLocked(idOrder_);
+            publishListLocked(idOrder_, lanes_);
             // Past publishListLocked's barrier nothing can still reference the
             // retired modules, so their pool slots are safe to recycle here.
             for (auto& pr : retired)
@@ -1258,7 +1350,9 @@ public:
                 kv.second.bypassed  = f->second.bypassed;
                 kv.second.branch    = f->second.branch;
                 kv.second.sidechain = f->second.sidechain;
+                kv.second.lane      = f->second.lane;
             }
+            lanes_ = preEditLanes_;
             preEditOrder_.clear();
             preEditFlags_.clear();
             editing_ = false;
@@ -1446,7 +1540,7 @@ public:
         for (const auto& s : spills_)
             if (const SpillTail* t = tailAtLocked(s.tail))
                 if (t->state.load(std::memory_order_acquire) == SpillTail::kDone) { any = true; break; }
-        if (any) publishListLocked(idOrder_);
+        if (any) publishListLocked(idOrder_, lanes_);
     }
 
     /// Tails held by the chain (ringing or awaiting retirement). Test hook.
@@ -1465,7 +1559,8 @@ public:
     // number describes an ALIGNED region rather than merely the latest of
     // several misaligned ones. With branch PDC switched off it is the old
     // figure and the old caveat: the branches disagree by up to this much.
-    // Bypassed nodes contribute nothing. Message thread.
+    // Bypassed nodes contribute nothing. Of two lanes it is the one that is
+    // heard. Message thread.
     //
     // From the PUBLISHED order, resolved through slotForPublishLocked — the same
     // rule recomputeBranchPdcLocked states in bold and every one of its five call
@@ -1478,7 +1573,8 @@ public:
     int chainLatencySamples() const
     {
         std::lock_guard<std::mutex> lock(writeMutex_);
-        return walkRegionsLocked(publishedOrder_, [](MergerModule*, const int*, int) {});
+        return walkRegionsLocked(publishedOrder_, publishedLanes_.state == kLanesNew ? 1 : 0,
+                                 [](MergerModule*, const int*, int) {});
     }
 
     // The rate the chain's modules were last prepared for (0 = never prepared).
@@ -1518,6 +1614,9 @@ public:
         // Heartbeat for the message thread's fade-out wait: if this stops
         // advancing, nobody is going to finish the fade and the wait gives up.
         rtBlocks_.fetch_add(1, std::memory_order_relaxed);
+        if (std::exchange(rtStartAtTargets_, false))
+            for (const auto& n : *snap)
+                if (n.module != nullptr) n.module->startAtTargets();
 
         // ---- branch PDC: SAMPLE-AND-CLEAR AT THE TOP (W5-E2) ---------------
         //
@@ -1549,7 +1648,6 @@ public:
         const bool branchesReady = !branchPtrs_.empty()
                                    && numChannels <= numChannels_
                                    && numFrames <= maxBlock_;
-        int activeBranches = 0; // 0 = no split region open
 
         // Sidechain key sources (v34). The seat's DRY input is this block as it
         // arrived, so it has to be copied BEFORE the first module runs — but
@@ -1605,20 +1703,122 @@ public:
         const float dt     = (float) numFrames * invSr;
         const float kPeak  = clamp01(dt / kMeterPeakTau);
         const float kRms   = clamp01(dt / kMeterRmsTau);
+        const BlockFacts facts{ numChannels, numFrames, branchesReady, wantsDry, songReady, songKeyCh,
+                                fadeReady, fadeInc, meter, kPeak, kRms };
+        // Idle sleep: a crossfade only advances in here, so a seat must not go
+        // to sleep with one mid-ramp (see rtMayRest).
+        const bool anyFading = snap->lanes.state == kLanesClosed
+                                   ? walkLaneRt(*snap, 0, channels, facts)
+                                   : walkBothLanesRt(*snap, channels, facts);
+
+        // Spillover tails (v37), after the WHOLE chain: each runs over silence
+        // and is summed into the chain output. A ringing tail keeps the seat
+        // awake (it is audio the sleep logic must not cut).
+        const bool tailsRinging = processSpillTailsRt(*snap, channels, numChannels, numFrames,
+                                                      fadeInc, invSr);
+
+        rtFadedLastBlock_.store(anyFading || tailsRinging, std::memory_order_relaxed);
+
+        // ---- branch PDC, re-derived AFTER the modules adopted (W4-D54) -----
+        //
+        // setParam publishes into each module's ParamMailbox and the CORE only
+        // adopts at the top of its next process(), but setParam also called
+        // recomputeBranchPdcLocked immediately — so the mergers were programmed
+        // from the latency the core had NOT yet replaced. Every adapter that
+        // delegates latencySamples() to its core (whammy, vibrato, harmonizer,
+        // klon) was affected; overdrive was not, because it answers from its own
+        // `p_` copy, which is updated synchronously. And it was not "one block
+        // early": nothing re-ran the recompute afterwards, so the region stayed
+        // misaligned until an unrelated publish/prepare happened along.
+        //
+        // The message thread cannot fix this by waiting — the one-block barrier
+        // proves no block is IN FLIGHT, not that one has RUN — so the re-derive
+        // belongs here, where the adoption just happened. It is gated on a flag
+        // the message thread sets, so an ordinary block does not pay for it and
+        // the pre-v36 path is byte-for-byte unchanged.
+        //
+        // The flag was SAMPLED AND CLEARED at the top of this block (W5-E2);
+        // consuming it here would leave a one-callback window in which a
+        // setParam is swallowed by a block whose modules never adopted it.
+        if (redoBranchPdc)
+            recomputeBranchPdcRt(*snap);
+    }
+
+    /// What process() worked out once for the whole block.
+    struct BlockFacts
+    {
+        int   numChannels, numFrames;
+        bool  branchesReady, wantsDry, songReady;
+        int   songKeyCh;
+        bool  fadeReady;
+        float fadeInc;
+        bool  meter;
+        float kPeak, kRms;
+    };
+
+    /// Audio thread. Both tones get the same input, and `channels` gets the mix
+    /// of the two. The weights add up to 1, so a fade is never louder than the
+    /// louder tone. True while something fades.
+    bool walkBothLanesRt(const Order& snap, float* const* channels, const BlockFacts& facts)
+    {
+        if (snap.lanes.opening != rtLaneOpening_)
+        {
+            rtLaneOpening_ = snap.lanes.opening;
+            rtLaneMix_ = 0.0f;
+        }
+        const float target = snap.lanes.state == kLanesNew ? 1.0f : 0.0f;
+        const size_t bytes = (size_t) facts.numFrames * sizeof(float);
+        // No scratch for this block shape: only the tone that is heard plays.
+        if (lanePtrs_.empty() || facts.numChannels > numChannels_ || facts.numFrames > maxBlock_)
+        {
+            rtLaneMix_ = target;
+            return walkLaneRt(snap, snap.lanes.state == kLanesNew ? 1 : 0, channels, facts);
+        }
+        for (int c = 0; c < facts.numChannels; ++c)
+            if (channels[c] != nullptr) std::memcpy(lanePtrs_[(size_t) c], channels[c], bytes);
+            else                        std::memset(lanePtrs_[(size_t) c], 0, bytes);
+
+        bool fading = walkLaneRt(snap, 0, channels, facts);
+        fading |= walkLaneRt(snap, 1, lanePtrs_.data(), facts);
+
+        const float start = rtLaneMix_;
+        fading |= start != target;
+        const float step = target > start ? facts.fadeInc : (target < start ? -facts.fadeInc : 0.0f);
+        for (int c = 0; c < facts.numChannels; ++c)
+        {
+            float* out = channels[c];
+            if (out == nullptr || (start == 0.0f && target == 0.0f)) continue;
+            const float* in = lanePtrs_[(size_t) c];
+            float w = start;
+            for (int i = 0; i < facts.numFrames; ++i)
+            {
+                w = clamp01(w + step);
+                out[i] = out[i] * (1.0f - w) + in[i] * w;
+            }
+            rtLaneMix_ = w;
+        }
+        return fading;
+    }
+
+    /// Audio thread. The nodes of one lane in chain order, in place. True while
+    /// one of them fades.
+    bool walkLaneRt(const Order& snap, int lane, float* const* channels, const BlockFacts& facts)
+    {
+        const auto [numChannels, numFrames, branchesReady, wantsDry, songReady, songKeyCh,
+                    fadeReady, fadeInc, meter, kPeak, kRms] = facts;
+        int activeBranches = 0; // 0 = no split region open
         // Carries the last measured buffer forward: in a LINEAR chain node k's
         // output is node k+1's input, so the input measure is free for every
         // node but the first.
         const float* measuredBuf = nullptr;
         float        measuredPeak = 0.0f, measuredMs = 0.0f;
-        // Idle sleep: a crossfade only advances in here, so a seat must not go
-        // to sleep with one mid-ramp (see rtMayRest).
         bool anyFading = false;
 
-        for (const auto& n : *snap)
+        for (const auto& n : snap)
         {
-            if (n.module == nullptr) continue;
+            if (n.module == nullptr || n.lane != lane) continue;
             // A post-chain spill tail (v37) is not part of the walk; it runs
-            // after it, below.
+            // after it, in process().
             if (n.spill != nullptr) continue;
             const bool routing = n.splitter != nullptr || n.merger != nullptr;
             if (n.bypassed && routing)
@@ -1872,38 +2072,7 @@ public:
             }
             scrubNonFinite(channels, numChannels, numFrames);
         }
-
-        // Spillover tails (v37), after the WHOLE chain: each runs over silence
-        // and is summed into the chain output. A ringing tail keeps the seat
-        // awake (it is audio the sleep logic must not cut).
-        const bool tailsRinging = processSpillTailsRt(*snap, channels, numChannels, numFrames,
-                                                      fadeInc, invSr);
-
-        rtFadedLastBlock_.store(anyFading || tailsRinging, std::memory_order_relaxed);
-
-        // ---- branch PDC, re-derived AFTER the modules adopted (W4-D54) -----
-        //
-        // setParam publishes into each module's ParamMailbox and the CORE only
-        // adopts at the top of its next process(), but setParam also called
-        // recomputeBranchPdcLocked immediately — so the mergers were programmed
-        // from the latency the core had NOT yet replaced. Every adapter that
-        // delegates latencySamples() to its core (whammy, vibrato, harmonizer,
-        // klon) was affected; overdrive was not, because it answers from its own
-        // `p_` copy, which is updated synchronously. And it was not "one block
-        // early": nothing re-ran the recompute afterwards, so the region stayed
-        // misaligned until an unrelated publish/prepare happened along.
-        //
-        // The message thread cannot fix this by waiting — the one-block barrier
-        // proves no block is IN FLIGHT, not that one has RUN — so the re-derive
-        // belongs here, where the adoption just happened. It is gated on a flag
-        // the message thread sets, so an ordinary block does not pay for it and
-        // the pre-v36 path is byte-for-byte unchanged.
-        //
-        // The flag was SAMPLED AND CLEARED at the top of this block (W5-E2);
-        // consuming it here would leave a one-callback window in which a
-        // setParam is swallowed by a block whose modules never adopted it.
-        if (redoBranchPdc)
-            recomputeBranchPdcRt(*snap);
+        return anyFading;
     }
 
     /// Audio thread. The same max-minus-branch arithmetic as
@@ -1921,6 +2090,12 @@ public:
     /// have produced.
     void recomputeBranchPdcRt(const Order& snap) noexcept
     {
+        recomputeLanePdcRt(snap, 0);
+        if (snap.lanes.state != kLanesClosed) recomputeLanePdcRt(snap, 1);
+    }
+
+    void recomputeLanePdcRt(const Order& snap, int lane) noexcept
+    {
         // Relaxed atomic load, never a plain read: writeMutex_ is not available
         // here and never will be (W5-E3).
         const bool pdc = branchPdc_.load(std::memory_order_relaxed);
@@ -1930,7 +2105,7 @@ public:
         for (const auto& n : snap)
         {
             DspModule* m = n.module;
-            if (m == nullptr || n.spill != nullptr) continue; // a tail is outside every region
+            if (m == nullptr || n.lane != lane || n.spill != nullptr) continue; // a tail is outside every region
 
             if (n.bypassed)
             {
@@ -2593,15 +2768,16 @@ private:
         // An UNMATCHED splitter auto-merges at chain end inside process()
         // itself, not through a MergerModule, so the total walkRegionsLocked
         // returns for it has nothing to compensate — documented, not forgotten.
-        (void) walkRegionsLocked(ids, [pdc](MergerModule* mg, const int* acc, int active)
-        {
-            const int mx = active > 0 ? maxBranch(acc, active) : 0;
-            for (int b = 0; b < kDspMaxBranches; ++b)
-                mg->setBranchDelay(b, (pdc && active > 0 && b < active) ? mx - acc[b] : 0);
-        });
+        for (int lane = 0; lane <= (publishedLanes_.state != kLanesClosed ? 1 : 0); ++lane)
+            (void) walkRegionsLocked(ids, lane, [pdc](MergerModule* mg, const int* acc, int active)
+            {
+                const int mx = active > 0 ? maxBranch(acc, active) : 0;
+                for (int b = 0; b < kDspMaxBranches; ++b)
+                    mg->setBranchDelay(b, (pdc && active > 0 && b < active) ? mx - acc[b] : 0);
+            });
     }
 
-    /// The ONE region walk. Returns the chain's total latency in samples —
+    /// The ONE region walk, over one lane. Returns the chain's total latency in samples —
     /// serial nodes summed, a split region counted as the MAX over its enabled
     /// branches — and calls `sink(merger, branchAcc, activeBranches)` at every
     /// merger it passes, with `activeBranches == 0` for a merger that closes no
@@ -2614,7 +2790,7 @@ private:
     /// Callers pass `publishedOrder_`, never `idOrder_`: see
     /// recomputeBranchPdcLocked. writeMutex_ held.
     template <class Sink>
-    int walkRegionsLocked(const std::vector<int>& ids, Sink&& sink) const
+    int walkRegionsLocked(const std::vector<int>& ids, int lane, Sink&& sink) const
     {
         int total = 0;
         int branchAcc[kDspMaxBranches] = { 0, 0, 0 };
@@ -2622,7 +2798,7 @@ private:
         for (int id : ids)
         {
             const Slot* slot = slotForPublishLocked(id);
-            if (slot == nullptr || slot->module == nullptr) continue;
+            if (slot == nullptr || slot->module == nullptr || slot->liveLane != lane) continue;
             DspModule* m = slot->module.get();
             const bool isSplit  = std::strcmp(m->typeId(), "splitter") == 0;
             const bool isMerger = std::strcmp(m->typeId(), "merger") == 0;
@@ -2689,7 +2865,7 @@ private:
         // Suppressed for the length of an edit scope — that suppression IS the
         // feature: one publication for a whole preset instead of one per node.
         if (editing_) return;
-        publishListLocked(idOrder_);
+        publishListLocked(idOrder_, lanes_);
     }
 
     /// `flags` is an optional bypass/branch/sidechain OVERRIDE, keyed by node
@@ -2698,7 +2874,7 @@ private:
     /// snapshot beginEdit took — see commitEdit for why publishing the old
     /// ORDER with the new FLAGS was a topology change the scope had promised
     /// was invisible until commit.
-    void publishListLocked(const std::vector<int>& ids,
+    void publishListLocked(const std::vector<int>& ids, LaneState lanes,
                            const std::map<int, NodeFlags>* flags = nullptr)
     {
         publishCount_.fetch_add(1, std::memory_order_relaxed);
@@ -2708,9 +2884,17 @@ private:
         // re-derives from `publishedOrder_`, and that has to be the order the
         // callback is actually running.
         publishedOrder_ = ids;
+        publishedLanes_ = lanes;
+        for (int id : ids)
+            if (Slot* slot = slotForPublishLocked(id))
+            {
+                const auto* before = flags != nullptr && flags->count(id) != 0 ? &flags->at(id) : nullptr;
+                slot->liveLane = lanes.state == kLanesClosed ? 0 : (before != nullptr ? before->lane : slot->lane);
+            }
         recomputeBranchPdcLocked(publishedOrder_);
         auto order = std::make_shared<Order>();
         order->reserve(ids.size());
+        order->lanes = lanes;
         // Does anything in THIS order want the dry-input key, or the song-mix
         // key? Decided once here, on the message thread, so the callback pays
         // for each copy only when a node is actually keyed off it — the same
@@ -2722,7 +2906,7 @@ private:
             Slot* slot = slotForPublishLocked(id);
             if (slot != nullptr && slot->module != nullptr)
             {
-                NodeFlags eff{ slot->bypassed, slot->branch, slot->sidechain };
+                NodeFlags eff{ slot->bypassed, slot->branch, slot->sidechain, slot->lane };
                 if (flags != nullptr)
                 {
                     auto fi = flags->find(id);
@@ -2743,6 +2927,7 @@ private:
                 NodeFade* fd = fadeAtLocked(slot->fade);
                 NodeRef ref{ m, eff.bypassed, eff.branch, sp, mg, mt, fd, eff.sidechain };
                 ref.spilling = slot->spilling;
+                ref.lane = slot->liveLane;
                 order->push_back(ref);
                 if (! eff.bypassed)
                 {
@@ -2858,6 +3043,8 @@ private:
     // thread reads next block, so it has to be derived from what is PLAYING,
     // never from the shadow. (writeMutex_.)
     std::vector<int>              publishedOrder_;
+    LaneState                     lanes_;          // v58, writeMutex_
+    LaneState                     publishedLanes_; // what is playing
     std::shared_ptr<const Order>  order_;         // atomic snapshot for the audio thread
     std::atomic<int>               rtNodeCount_{ 0 }; // lock-free count for the audio thread
     // Idle sleep (IdleSleep.h). The generation starts at 1 so a seat's first
@@ -2898,6 +3085,7 @@ private:
     bool                                committing_ = false;
     std::condition_variable             editCv_;
     std::vector<int>                    preEditOrder_;
+    LaneState                           preEditLanes_;
     std::map<int, NodeFlags>            preEditFlags_;
     std::vector<int>                    editAdded_;
     std::vector<std::pair<int, Slot>>   editRemoved_;
@@ -2914,12 +3102,18 @@ private:
     std::vector<int>                       freeFades_;
     std::atomic<float>                     rtFadeInc_{ 1.0f / (kFadeSeconds * 44100.0f) };
     std::atomic<unsigned>                  rtBlocks_{ 0 }; // process() heartbeat
+    bool                                   rtStartAtTargets_ = false; // audio thread only
     /// How many 1 ms sleeps structure edits have spent waiting for a fade.
     /// Test/diagnostic hook: an edit on a chain nothing is processing must cost
     /// ZERO of them.
     std::atomic<unsigned long>             fadeWaitSleeps_{ 0 };
     std::vector<float>                     dryData_;   // nch * maxBlock, sized in prepare()
     std::vector<float*>                    dryPtrs_;   // [channel] -> dry copy
+    // The second lane (v58), nch * maxBlock, sized in prepare().
+    std::vector<float>                     laneData_;
+    std::vector<float*>                    lanePtrs_;
+    float                                  rtLaneMix_ = 0.0f; // how much of lane 1 is heard, audio thread only
+    unsigned                               rtLaneOpening_ = 0; // the opening rtLaneMix_ belongs to, audio thread only
     // Sidechain key: the chain's input block (v34). Sized in prepare();
     // rtSidechainDry_ says whether the published order needs it filled.
     std::vector<float>                     scDryData_;

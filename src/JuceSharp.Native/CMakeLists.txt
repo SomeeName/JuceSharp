@@ -5,7 +5,7 @@ project(JuceSharpNative
     # sees. It sat at 0.3.0 for five releases while dca_version_string()
     # hard-coded the same stale number a second time; the string is generated
     # from this now, so there is one place to bump.
-    VERSION 1.7.0
+    VERSION 1.8.0
     DESCRIPTION "JuceSharp native audio engine (JUCE-based)"
     # C is required as of JUCE 8.0.15 (and by 9.x, which builds its zlib/FLAC as C) — its own CMakeLists hard-errors with
     # "A C compiler is required to build targets that depend on JUCE" when the
@@ -295,6 +295,8 @@ set(JUCESHARP_CORE_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/synth/ChartVoiceFactory.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/synth/PlaceholderPluckVoice.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/RubberBandAudioSource.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/SongTransport.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/StemGroupBus.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/PanningAudioSource.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/MirrorOutput.h
     ${CMAKE_CURRENT_SOURCE_DIR}/src/NullAudioIODevice.h

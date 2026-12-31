@@ -61,7 +61,7 @@ public sealed class AbiV38Tests
         Assert.Equal(bad, NativeMethods.EngineChartSourceSetEnabledForPlayer(nint.Zero, 0, 1));
         Assert.Equal(bad, NativeMethods.EngineChartSourceSetVoiceForPlayer(nint.Zero, 0, 0));
         Assert.Equal(bad, NativeMethods.EngineChartSourceSetParamsForPlayer(nint.Zero, 0, 1f, 0.0, 0));
-        var st = new NativeMethods.DcaChartSourceStatus { StructBytes = Unsafe.SizeOf<NativeMethods.DcaChartSourceStatus>() };
+        var st = new DcaChartSourceStatus { StructBytes = Unsafe.SizeOf<DcaChartSourceStatus>() };
         Assert.Equal(bad, NativeMethods.EngineChartSourceGetStatusForPlayer(nint.Zero, 0, ref st));
         Assert.Equal(bad, NativeMethods.EngineSetInstrumentRoute(nint.Zero, 0));
         Assert.Equal(bad, NativeMethods.EngineGetInstrumentRoute(nint.Zero, out var route));
@@ -90,10 +90,10 @@ public sealed class AbiV38Tests
         Assert.Equal(60, (int)Marshal.OffsetOf<NativeMethods.DcaChartNote>(nameof(NativeMethods.DcaChartNote.Strum)));
         Assert.Equal(16, Unsafe.SizeOf<NativeMethods.DcaChartBendPoint>());
         // v38 shipped 80 bytes; v40 APPENDED six fields (cbSize contract): 112.
-        Assert.Equal(112, Unsafe.SizeOf<NativeMethods.DcaChartSourceStatus>());
-        Assert.Equal(32, (int)Marshal.OffsetOf<NativeMethods.DcaChartSourceStatus>(nameof(NativeMethods.DcaChartSourceStatus.NotesStarted)));
-        Assert.Equal(56, (int)Marshal.OffsetOf<NativeMethods.DcaChartSourceStatus>(nameof(NativeMethods.DcaChartSourceStatus.SongSeconds)));
-        Assert.Equal(72, (int)Marshal.OffsetOf<NativeMethods.DcaChartSourceStatus>(nameof(NativeMethods.DcaChartSourceStatus.OffsetSeconds)));
+        Assert.Equal(112, Unsafe.SizeOf<DcaChartSourceStatus>());
+        Assert.Equal(32, (int)Marshal.OffsetOf<DcaChartSourceStatus>(nameof(DcaChartSourceStatus.NotesStarted)));
+        Assert.Equal(56, (int)Marshal.OffsetOf<DcaChartSourceStatus>(nameof(DcaChartSourceStatus.SongSeconds)));
+        Assert.Equal(72, (int)Marshal.OffsetOf<DcaChartSourceStatus>(nameof(DcaChartSourceStatus.OffsetSeconds)));
 
         Assert.Equal(Unsafe.SizeOf<NativeMethods.DcaChartNote>(), Unsafe.SizeOf<JuceChartNote>());
         Assert.Equal(Unsafe.SizeOf<NativeMethods.DcaChartBendPoint>(), Unsafe.SizeOf<JuceChartBendPoint>());

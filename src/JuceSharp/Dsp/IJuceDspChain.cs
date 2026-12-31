@@ -94,6 +94,12 @@ public interface IJuceDspChain
     /// See <see cref="JuceDspChain.BranchLatencyCompensation" />.</summary>
     bool BranchLatencyCompensation { get; set; }
 
+    /// <inheritdoc cref="JuceDspChain.SetLanes(JuceDspLanes)" />
+    void SetLanes(JuceDspLanes lanes);
+
+    /// <inheritdoc cref="JuceDspChain.SetNodeLane(int, int)" />
+    void SetNodeLane(int nodeId, int lane);
+
     /// <summary>Ring removed delays/reverbs out as post-chain tails (default off).
     /// See <see cref="JuceDspChain.Spillover" />.</summary>
     bool Spillover { get; set; }

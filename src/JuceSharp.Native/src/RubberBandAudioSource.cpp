@@ -62,6 +62,15 @@ void RubberBandAudioSource::prepareToPlay(int blockSize, double sampleRate)
     if (inner_ != nullptr)
         inner_->prepareToPlay(blockSize, sampleRate);
 
+    // In a stem group: the shared stretcher does the work, so this one would only
+    // take memory and tens of ms to build. Leaving the group prepares again.
+    if (bypass_.load(std::memory_order_acquire))
+    {
+        std::lock_guard<std::mutex> lk(stretcherMutex_);
+        releaseStretcherLocked();
+        return;
+    }
+
     // The OWNING engine's flag, not a process-global one.
     const bool useFaster = engineQuality_ != nullptr
                         && engineQuality_->load(std::memory_order_acquire) != 0;
@@ -135,6 +144,7 @@ void RubberBandAudioSource::prepareToPlay(int blockSize, double sampleRate)
         staleResamplerAbove_ = staleAbove;
         old               = std::move(stretcher_);
         stretcher_        = std::move(fresh);
+        ++builds_;
         // presizeForRatioRange left it at 1.0 / 1.0, whatever was applied before.
         appliedTempo_     = 1.0;
         clearQueueLocked();
@@ -336,10 +346,16 @@ void RubberBandAudioSource::releaseResources()
     // the position poll: this runs on the device thread at every device
     // change, which is exactly when the other two are busiest.
     std::lock_guard<std::mutex> lk(stretcherMutex_);
+    releaseStretcherLocked();
+}
+
+void RubberBandAudioSource::releaseStretcherLocked()
+{
     publishReadAhead(0);
     stretcher_.reset();
     stretching_       = false;
     discardRemaining_ = 0;
+    clearQueueLocked();
     pullBuffer_.setSize(0, 0);
     retrieveBuffer_.setSize(0, 0);
 }
@@ -461,16 +477,16 @@ void RubberBandAudioSource::getNextAudioBlock(const juce::AudioSourceChannelInfo
     // unity fast paths below, which is why the RT gate measures this one.
     DCA_RT_LOCK_GUARD(stretcherMutex_, "stretcherMutex");
 
-    if (! stretcher_ || inner_ == nullptr || info.numSamples <= 0)
+    // Bypassed: an upstream stem-group stretcher handles tempo/pitch for the
+    // whole group, so pass straight through. There may be no stretcher at all.
+    const bool bypassed = bypass_.load(std::memory_order_acquire);
+    if (inner_ == nullptr || info.numSamples <= 0 || (! bypassed && ! stretcher_))
     {
         publishReadAhead(0);
         if (info.buffer != nullptr) info.clearActiveBufferRegion();
         return;
     }
-
-    // Bypassed: an upstream stem-group stretcher handles tempo/pitch for the
-    // whole group, so pass straight through. setBypass reset the stretcher.
-    if (bypass_.load(std::memory_order_acquire))
+    if (bypassed)
     {
         publishReadAhead(0);
         inner_->getNextAudioBlock(info);

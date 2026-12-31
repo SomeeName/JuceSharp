@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace dcrig
@@ -248,6 +249,8 @@ public:
         face_.reset();
     }
 
+    void startAtTargets() override { startAtTargets_ = true; }
+
     bool setParam(const char* id, float v) override
     {
         if (!std::strcmp(id, "inputDb"))  { inputDb_.store(clampf(v, kTrimMinDb, kTrimMaxDb), std::memory_order_relaxed); return true; }
@@ -322,7 +325,7 @@ public:
             out = (rateMismatch_.load(std::memory_order_relaxed) || reloading_.load(std::memory_order_relaxed)) ? 1.0f : 0.0f;
             return true;
         }
-        if (!std::strcmp(id, "loading"))      { out = loading_.load(std::memory_order_acquire) ? 1.0f : 0.0f; return true; }
+        if (!std::strcmp(id, "loading"))      { out = loading() ? 1.0f : 0.0f; return true; }
         if (!std::strcmp(id, "loadFailed"))   { out = loadFailed_.load(std::memory_order_acquire) ? 1.0f : 0.0f; return true; }
         if (!std::strcmp(id, "resampling"))   { out = resampling_.load(std::memory_order_relaxed) ? 1.0f : 0.0f; return true; }
         // "retiredPending" — captures parked for the worker to reclaim. The
@@ -395,6 +398,12 @@ public:
 
         // Params reach the face here, never from setParam (audit #4).
         faceMail_.applyPending(face_);
+        const bool jump = std::exchange(startAtTargets_, false);
+        if (jump)
+        {
+            face_.startAtTargets();
+            trimPrimed_ = false;
+        }
 
         // Both trims RAMP across the block from where the previous block
         // ended (AudioEngine::rampOrScale's rule); the face's own pre-gain
@@ -446,7 +455,7 @@ public:
         // Post half of the face runs at the ENGINE rate, so its response is
         // identical whether or not the converters are in the path.
         applyOutputGain(outScratch_.data(), lastOutG_, outTarget, numFrames);
-        if (next != nullptr && next != snap) fadeOver(*next, step, outputDb, numFrames);
+        if (next != nullptr && next != snap) fadeOver(*next, step, outputDb, numFrames, jump);
         face_.processPost(outScratch_.data(), numFrames);
 
         for (int c = 0; c < numChannels; ++c)
@@ -465,6 +474,7 @@ public:
     }
 
     int latencySamples() const override { return latency_.load(std::memory_order_relaxed); }
+    bool loading() const noexcept override { return loading_.load(std::memory_order_acquire); }
 
     const char* typeId() const override { return "namamp"; }
 
@@ -492,7 +502,7 @@ private:
     /// capture plays on at full level for the first `startFrames`, because the
     /// converters of the new one give silence that long. Both captures run for
     /// these few milliseconds, never longer.
-    void fadeOver(LoadedModel& next, SwitchStep step, float outputDb, int n)
+    void fadeOver(LoadedModel& next, SwitchStep step, float outputDb, int n, bool jump)
     {
         if (next.hostRate != liveRate_.load(std::memory_order_relaxed)
             || next.hostBlock != liveBlock_.load(std::memory_order_relaxed)) return;
@@ -505,6 +515,7 @@ private:
             fadeHold_ = next.startFrames;
             lastFadeG_ = target;
         }
+        else if (jump) lastFadeG_ = target;
 
         float* in = fadeScratch_.data();
         runCapture(next, in, n);
@@ -912,6 +923,7 @@ private:
     float lastInG_  = 1.0f;
     float lastOutG_ = 1.0f;
     bool  trimPrimed_ = false;
+    bool  startAtTargets_ = false; // audio thread only
     // Audio-thread-only: the fade from active_ to next_.
     std::vector<float> fadeScratch_;    // sized in prepare()
     float fadeMix_   = 0.0f;     // 0 = only the old capture, 1 = only the new one

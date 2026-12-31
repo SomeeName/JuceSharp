@@ -143,6 +143,18 @@ target_link_libraries(juce_sharp_preload_callback_bench
 target_compile_definitions(juce_sharp_preload_callback_bench PRIVATE ${JUCESHARP_CORE_DEFINITIONS})
 target_compile_features(juce_sharp_preload_callback_bench PRIVATE cxx_std_17)
 
+# Times the callback with a slowed song, alone and with stems. The whole engine in
+# the release CRT on the null device. Run by hand.
+add_executable(juce_sharp_stretch_callback_bench EXCLUDE_FROM_ALL stretch_callback_bench.cpp ${JUCESHARP_CORE_SOURCES})
+target_include_directories(juce_sharp_stretch_callback_bench PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src
+    ${rubberband_SOURCE_DIR} ${rubberband_SOURCE_DIR}/rubberband)
+target_link_libraries(juce_sharp_stretch_callback_bench
+    PRIVATE
+        ${JUCESHARP_CORE_JUCE_MODULES}
+        juce::juce_recommended_config_flags)
+target_compile_definitions(juce_sharp_stretch_callback_bench PRIVATE ${JUCESHARP_CORE_DEFINITIONS})
+target_compile_features(juce_sharp_stretch_callback_bench PRIVATE cxx_std_17)
+
 # Header-only in-house DSP regressions: deterministic, no device or JUCE startup.
 add_executable(juce_sharp_tone_regressions dsp/tone_regressions.cpp ${JUCESHARP_RIG_FACTORY_SOURCES})
 target_compile_definitions(juce_sharp_tone_regressions PRIVATE DOTCHARTER_DSP_NEURAL=0)
@@ -459,4 +471,37 @@ if(WIN32)
     # JuceSharp suite run after it would then skip the end-to-end test for want
     # of the bundle. So the gate's own build step produces the plugin too.
     add_dependencies(juce_sharp_rtcheck dc_test_halfgain_plugin)
+
+    # Test-only: one VST3 file with two effects and an instrument (DotCharter #2516). See the
+    # comment in SuitePlugin.cpp. A single file, so that a test can copy it under another name.
+    set(DC_VST3_SDK "${juce_SOURCE_DIR}/modules/juce_audio_processors_headless/format_types/VST3_SDK")
+    add_library(dc_test_suite MODULE
+        vst3_suite/SuitePlugin.cpp
+        ${DC_VST3_SDK}/base/source/baseiids.cpp
+        ${DC_VST3_SDK}/base/source/fbuffer.cpp
+        ${DC_VST3_SDK}/base/source/fdebug.cpp
+        ${DC_VST3_SDK}/base/source/fobject.cpp
+        ${DC_VST3_SDK}/base/source/fstreamer.cpp
+        ${DC_VST3_SDK}/base/source/fstring.cpp
+        ${DC_VST3_SDK}/base/source/updatehandler.cpp
+        ${DC_VST3_SDK}/base/thread/source/flock.cpp
+        ${DC_VST3_SDK}/pluginterfaces/base/conststringtable.cpp
+        ${DC_VST3_SDK}/pluginterfaces/base/coreiids.cpp
+        ${DC_VST3_SDK}/pluginterfaces/base/funknown.cpp
+        ${DC_VST3_SDK}/pluginterfaces/base/ustring.cpp
+        ${DC_VST3_SDK}/public.sdk/source/common/pluginview.cpp
+        ${DC_VST3_SDK}/public.sdk/source/vst/vstbus.cpp
+        ${DC_VST3_SDK}/public.sdk/source/vst/vstcomponent.cpp
+        ${DC_VST3_SDK}/public.sdk/source/vst/vstcomponentbase.cpp
+        ${DC_VST3_SDK}/public.sdk/source/vst/vsteditcontroller.cpp
+        ${DC_VST3_SDK}/public.sdk/source/vst/vstinitiids.cpp
+        ${DC_VST3_SDK}/public.sdk/source/vst/vstparameters.cpp)
+    target_include_directories(dc_test_suite PRIVATE ${DC_VST3_SDK})
+    target_compile_definitions(dc_test_suite PRIVATE
+        $<IF:$<CONFIG:Debug>,DEVELOPMENT=1,RELEASE=1> _CRT_SECURE_NO_WARNINGS)
+    set_target_properties(dc_test_suite PROPERTIES
+        OUTPUT_NAME "DcTestSuite"
+        SUFFIX ".vst3"
+        LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/test-plugins>")
+    add_dependencies(juce_sharp_rtcheck dc_test_suite)
 endif()

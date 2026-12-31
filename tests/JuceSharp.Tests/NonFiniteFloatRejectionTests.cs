@@ -73,6 +73,7 @@ public sealed class NonFiniteFloatRejectionTests : IDisposable
         AssertFloat1(x => NativeMethods.EngineSetMasterVolume(h, x), 0.5f, "set_master_volume");
         AssertFloat1(x => NativeMethods.EngineSetMonitorGain(h, x), 0.5f, "set_monitor_gain");
         AssertFloat1(x => NativeMethods.EngineSetInputGain(h, x), 0.5f, "set_input_gain");
+        AssertFloat1(x => NativeMethods.EngineSetGuitarGain(h, x), 0.5f, "set_guitar_gain");
         AssertFloat1(x => NativeMethods.EngineSetInstrumentGain(h, x), 0.5f, "set_instrument_gain");
         AssertFloat1(x => NativeMethods.EngineSetInputPitchShift(h, x), -2.0f, "set_input_pitch_shift");
         AssertFloat1(x => NativeMethods.EngineSetPlayerInputPitchShift(h, 0, x), -2.0f,
@@ -239,7 +240,7 @@ public sealed class NonFiniteFloatRejectionTests : IDisposable
         // reflection sees).
         var covered = new HashSet<string>(StringComparer.Ordinal)
         {
-            "EngineSetMasterVolume", "EngineSetMonitorGain", "EngineSetInputGain",
+            "EngineSetMasterVolume", "EngineSetMonitorGain", "EngineSetInputGain", "EngineSetGuitarGain",
             "EngineSetInstrumentGain", "EngineSetInputPitchShift",
             "EngineSetPlayerInputPitchShift", "EngineSetPlayerMonitorGain",
             "EngineSetEqTrim", "EngineSetClickGain", "EngineSetStemGroupTempo", "EngineSetStemGroupPitch",
